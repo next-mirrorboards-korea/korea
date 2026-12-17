@@ -8,9 +8,12 @@ use korea::envelope::{Envelope, Variables};
 const TOKEN: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
 fn token() -> GuardToken {
-    CallerEnvelope::read(&Variables::from_pairs([("KOREA_CALLER_GUARD_TOKEN", TOKEN)]))
-        .unwrap()
-        .guard_token
+    CallerEnvelope::read(&Variables::from_pairs([(
+        "KOREA_CALLER_GUARD_TOKEN",
+        TOKEN,
+    )]))
+    .unwrap()
+    .guard_token
 }
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -223,7 +226,10 @@ fn only_the_guard_token_lets_caller_headers_through() {
 #[test]
 fn a_guard_token_is_64_lowercase_hex_characters_and_never_shown() {
     let read = |value: &str| {
-        CallerEnvelope::read(&Variables::from_pairs([("KOREA_CALLER_GUARD_TOKEN", value)]))
+        CallerEnvelope::read(&Variables::from_pairs([(
+            "KOREA_CALLER_GUARD_TOKEN",
+            value,
+        )]))
     };
     for bad in [
         "",
@@ -237,7 +243,10 @@ fn a_guard_token_is_64_lowercase_hex_characters_and_never_shown() {
     assert!(CallerEnvelope::read(&Variables::from_pairs(std::iter::empty())).is_err());
 
     let shown = format!("{:?}", token());
-    assert!(!shown.contains(TOKEN) && !shown.contains(&TOKEN[..8]), "{shown}");
+    assert!(
+        !shown.contains(TOKEN) && !shown.contains(&TOKEN[..8]),
+        "{shown}"
+    );
 }
 
 #[test]
