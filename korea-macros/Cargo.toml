@@ -1,0 +1,18 @@
+[package]
+name = "korea-macros"
+version = "0.1.0"
+description = "Makra Korei: derive(Envelope) dla koperty konfiguracji"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }
+
+[lints]
+workspace = true

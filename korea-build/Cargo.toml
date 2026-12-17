@@ -1,0 +1,13 @@
+[package]
+name = "korea-build"
+version = "0.1.0"
+description = "Korea: generowanie kodu usług z proto w build.rs, z jednego grafu buf workspace'u"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+connectrpc-build = { workspace = true }
+
+[lints]
+workspace = true

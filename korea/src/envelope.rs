@@ -1,0 +1,211 @@
+//! Koperta konfiguracji (FW-56…FW-59).
+//!
+//! Koperta to typowana konfiguracja komponentu: struktura w Rust z
+//! `#[derive(korea::Envelope)]` jest jedynym źródłem jej typu (FW-57). Proces czyta
+//! konfigurację tylko przez kopertę (FW-58). Rodzaj koperty wyznacza przedrostek zmiennych:
+//! koperta `korea_server` czyta pole `listen` ze zmiennej `KOREA_SERVER_LISTEN`.
+//!
+//! Sekrety nie mają tu typu wartości: sekret w kopercie jest zawsze odwołaniem (FW-59),
+//! a typ odwołania przychodzi razem z usługą kluczy.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+/// Koperta: konfiguracja czytana w całości albo wcale.
+pub trait Envelope: Sized {
+    /// Rodzaj w snake_case; wielkimi literami z `_` na końcu daje przedrostek zmiennych.
+    const KIND: &'static str;
+
+    /// Pola w kolejności deklaracji, z metadanymi do schematu koperty.
+    const FIELDS: &'static [Field];
+
+    /// Czyta kopertę ze zmiennych.
+    fn read(variables: &Variables) -> Result<Self, EnvelopeError>;
+
+    /// Czyta kopertę ze zmiennych środowiska procesu.
+    fn from_env() -> Result<Self, EnvelopeError> {
+        Self::read(&Variables::from_env())
+    }
+}
+
+/// Pole koperty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    /// Końcówka nazwy zmiennej, np. `LISTEN`.
+    pub suffix: &'static str,
+    /// Rodzaj wartości.
+    pub kind: FieldKind,
+    /// Pole typu `Option<_>`: brak zmiennej daje `None`.
+    pub optional: bool,
+    /// Wartość, gdy zmiennej nie ma.
+    pub default: Option<&'static str>,
+    /// Opis z komentarza dokumentacyjnego pola.
+    pub description: &'static str,
+}
+
+impl Field {
+    /// Pełna nazwa zmiennej pola w kopercie rodzaju `kind`.
+    pub fn variable(&self, kind: &str) -> String {
+        format!("{}_{}", kind.to_uppercase(), self.suffix)
+    }
+}
+
+/// Rodzaj wartości pola.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Tekst.
+    String,
+    /// Liczba całkowita bez znaku.
+    Integer,
+    /// `true` albo `false`.
+    Boolean,
+    /// Adres gniazda, np. `127.0.0.1:8080`.
+    SocketAddress,
+    /// Ścieżka w systemie plików.
+    Path,
+}
+
+/// Typ pola koperty: rodzaj i parser.
+pub trait Value: Sized {
+    /// Rodzaj wartości w schemacie.
+    const KIND: FieldKind;
+    /// `true` tylko dla `Option<_>`.
+    const OPTIONAL: bool = false;
+
+    /// Wartość z tekstu zmiennej.
+    fn parse(text: &str) -> Result<Self, String>;
+
+    /// Wartość, gdy zmiennej nie ma i pole nie ma wartości domyślnej.
+    fn missing() -> Option<Self> {
+        None
+    }
+}
+
+impl Value for String {
+    const KIND: FieldKind = FieldKind::String;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        Ok(text.to_owned())
+    }
+}
+
+impl Value for u16 {
+    const KIND: FieldKind = FieldKind::Integer;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        text.parse().map_err(|error| format!("{error}"))
+    }
+}
+
+impl Value for u32 {
+    const KIND: FieldKind = FieldKind::Integer;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        text.parse().map_err(|error| format!("{error}"))
+    }
+}
+
+impl Value for u64 {
+    const KIND: FieldKind = FieldKind::Integer;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        text.parse().map_err(|error| format!("{error}"))
+    }
+}
+
+impl Value for bool {
+    const KIND: FieldKind = FieldKind::Boolean;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err("expected true or false".to_owned()),
+        }
+    }
+}
+
+impl Value for SocketAddr {
+    const KIND: FieldKind = FieldKind::SocketAddress;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        text.parse().map_err(|error| format!("{error}"))
+    }
+}
+
+impl Value for PathBuf {
+    const KIND: FieldKind = FieldKind::Path;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        Ok(PathBuf::from(text))
+    }
+}
+
+impl<T: Value> Value for Option<T> {
+    const KIND: FieldKind = T::KIND;
+    const OPTIONAL: bool = true;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        T::parse(text).map(Some)
+    }
+
+    fn missing() -> Option<Self> {
+        Some(None)
+    }
+}
+
+/// Zmienne, z których czyta się koperty: środowisko procesu albo mapa w teście.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Variables {
+    values: BTreeMap<String, String>,
+}
+
+impl Variables {
+    /// Zmienne środowiska procesu; zmienne, które nie są UTF-8, pomija.
+    pub fn from_env() -> Self {
+        Self {
+            values: std::env::vars().collect(),
+        }
+    }
+
+    /// Zmienne z par nazwa–wartość.
+    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self {
+            values: pairs
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+        }
+    }
+
+    /// Wartość pola `field` koperty rodzaju `kind`. Tekst bez spacji na brzegach; pusta
+    /// zmienna liczy się jak brak zmiennej.
+    pub fn value<T: Value>(&self, kind: &str, field: &Field) -> Result<T, EnvelopeError> {
+        let variable = field.variable(kind);
+        let text = self
+            .values
+            .get(&variable)
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .or(field.default);
+
+        match text {
+            Some(text) => {
+                T::parse(text).map_err(|reason| EnvelopeError::Invalid { variable, reason })
+            }
+            None => T::missing().ok_or(EnvelopeError::Missing { variable }),
+        }
+    }
+}
+
+/// Błąd odczytu koperty.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EnvelopeError {
+    /// Wymagana zmienna nie jest ustawiona.
+    #[error("{variable} is required")]
+    Missing { variable: String },
+    /// Zmienna ma wartość, której typ pola nie przyjmuje.
+    #[error("{variable} is invalid: {reason}")]
+    Invalid { variable: String, reason: String },
+}

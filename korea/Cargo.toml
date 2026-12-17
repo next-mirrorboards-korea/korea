@@ -1,0 +1,38 @@
+[package]
+name = "korea"
+version = "0.1.0"
+description = "Korea: start procesu serwera na connectrpc i buffa, koperty konfiguracji, transporty klientów"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+connectrpc = { workspace = true }
+korea-macros = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+connectrpc = { workspace = true, features = ["client", "server"] }
+connectrpc-health = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+js-sys = { workspace = true }
+send_wrapper = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+wasm-streams = { workspace = true }
+web-sys = { workspace = true, features = ["Headers", "ReadableStream", "Request", "RequestInit", "Response"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
