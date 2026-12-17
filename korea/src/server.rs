@@ -21,6 +21,7 @@
 use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,6 +59,9 @@ pub struct ServerEnvelope {
     /// Odstęp pingów HTTP/2, które trzymają przy życiu długie strumienie; większy od zera.
     #[field(default = "20s")]
     pub http2_keepalive: NonZeroDuration,
+    /// Najwięcej równoczesnych strumieni HTTP/2 (wywołań) na jedno połączenie; większe od zera.
+    #[field(default = "128")]
+    pub max_streams: NonZeroU32,
 }
 
 /// Sygnał zamykania dla usług: spełnia się, gdy serwer zaczyna kończyć wywołania.
@@ -83,6 +87,7 @@ pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
     keepalive: Duration,
+    max_streams: NonZeroU32,
     notice: Duration,
     grace: Duration,
     stopping: Stopping,
@@ -116,6 +121,7 @@ impl Server {
             listener,
             local_addr,
             keepalive: envelope.http2_keepalive.get(),
+            max_streams: envelope.max_streams,
             notice: envelope.shutdown_notice.get(),
             grace: envelope.shutdown_grace,
             stopping: Stopping::default(),
@@ -203,7 +209,9 @@ impl Server {
         let token = self.stopping.token.clone();
         let serving = connectrpc::axum::serve(self.listener, app)
             .with_connection_config(
-                ConnectionConfig::new().with_http2_keepalive_interval(self.keepalive),
+                ConnectionConfig::new()
+                    .with_http2_keepalive_interval(self.keepalive)
+                    .with_max_concurrent_streams(self.max_streams.get()),
             )
             .with_graceful_shutdown(token.clone().cancelled_owned());
         let serving = std::future::IntoFuture::into_future(serving);

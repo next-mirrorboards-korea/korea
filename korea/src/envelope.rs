@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -107,6 +108,15 @@ impl Value for u32 {
 
     fn parse(text: &str) -> Result<Self, String> {
         text.parse().map_err(|error| format!("{error}"))
+    }
+}
+
+impl Value for NonZeroU32 {
+    const KIND: FieldKind = FieldKind::Integer;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let number: u32 = text.parse().map_err(|error| format!("{error}"))?;
+        NonZeroU32::new(number).ok_or_else(|| "must be greater than zero".to_owned())
     }
 }
 

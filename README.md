@@ -23,9 +23,19 @@ jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc:
 
 Strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego i pisze trzy swoje (FW-184):
 `Aura-Caller-Identity` (pełna nazwa, np. `mania/ala`), `Aura-Caller-Namespace` (przestrzeń, np.
-`mania`) i `Aura-Caller-Delegation` (rodzaj delegacji, np. `CLIENT`). `korea::caller::Caller`
-pisze je (`write`) i czyta (`from_headers`) ściśle: brak nagłówka, nagłówek dwa razy albo zła
+`mania`) i `Aura-Caller-Delegation` (rodzaj delegacji, np. `CLIENT`). Dopisuje też
+`Aura-Guard-Token`: token, który zna tylko on i usługa za nim, więc nagłówki dzwoniącego od
+kogoś, kto ominie strażnika, nie przejdą. `korea::caller::Caller` pisze je (`write`) i czyta
+(`from_headers`, token w stałym czasie) ściśle: brak nagłówka, nagłówek dwa razy albo zła
 postać to błąd, który nazywa nagłówek, nigdy jego wartość.
+
+Token leży w kopercie `korea_caller`, którą czytają i strażnik, i usługa:
+
+| Zmienna | Znaczenie |
+| --- | --- |
+| `KOREA_CALLER_GUARD_TOKEN` | token strażnika: 64 małe litery szesnastkowe (32 losowe bajty), ten sam w strażniku i usłudze; bez wartości domyślnej |
+
+Na localnecie losuje go `axmx` przy każdym `up`. `Debug` tokenu go nie pokazuje.
 
 ## Koperta serwera
 
@@ -36,6 +46,7 @@ postać to błąd, który nazywa nagłówek, nigdy jego wartość.
 | `KOREA_SERVER_SHUTDOWN_NOTICE` | `1s` | czas od `NOT_SERVING` do początku zamykania |
 | `KOREA_SERVER_SHUTDOWN_GRACE` | `10s` | najdłuższe czekanie na trwające wywołania |
 | `KOREA_SERVER_HTTP2_KEEPALIVE` | `20s` | odstęp pingów HTTP/2 |
+| `KOREA_SERVER_MAX_STREAMS` | `128` | najwięcej równoczesnych strumieni HTTP/2 na połączenie |
 
 Czasy mają jednostkę `ms`, `s` albo `m`. Drugi SIGTERM albo SIGINT w trakcie zamykania kończy
 proces od razu.

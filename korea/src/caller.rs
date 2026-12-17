@@ -8,14 +8,24 @@
 //!   np. `mania`;
 //! - `Aura-Caller-Delegation`: rodzaj delegacji, np. `CLIENT`.
 //!
+//! Nagłówkom wierzy się tylko z tokenem strażnika (`Aura-Guard-Token`, [`GuardToken`]): wspólnym
+//! sekretem strażnika i usługi za nim, który oba procesy biorą z koperty `korea_caller`
+//! (`KOREA_CALLER_GUARD_TOKEN`). Ktoś, kto dojdzie do usługi z pominięciem strażnika, nie zna
+//! tokenu, więc jego nagłówki `Aura-Caller-*` nie przejdą. Strażnik usuwa też token przysłany
+//! przez klienta, jak każdy nagłówek `Aura-*`.
+//!
 //! Usługa za strażnikiem czyta je przez [`Caller::from_headers`], a strażnik pisze przez
-//! [`Caller::write`]: obie strony mają jedne nazwy i jedną postać. Odczyt jest ścisły: brak
+//! [`Caller::write`]: obie strony mają jedne nazwy i jedną postać. Token porównuje tylko
+//! `from_headers`, w stałym czasie. Odczyt jest ścisły: brak
 //! nagłówka, nagłówek dwa razy albo wartość w złej postaci to błąd, który nazywa nagłówek,
 //! nigdy jego wartość. Postać nazwy sprawdzana tu to sam kształt (etykiety z `a-z`, `0-9`
 //! i `-`, najwyżej jeden `/`); pełne reguły nazw (FW-101) stosuje łańcuch, z którego strażnik
 //! bierze tożsamość.
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use subtle::ConstantTimeEq;
+
+use crate::envelope::{FieldKind, Value};
 
 /// Nagłówek z pełną nazwą tożsamości dzwoniącego.
 pub const IDENTITY_HEADER: &str = "aura-caller-identity";
@@ -23,8 +33,57 @@ pub const IDENTITY_HEADER: &str = "aura-caller-identity";
 pub const NAMESPACE_HEADER: &str = "aura-caller-namespace";
 /// Nagłówek z rodzajem delegacji dzwoniącego.
 pub const DELEGATION_HEADER: &str = "aura-caller-delegation";
-/// Wszystkie nagłówki dzwoniącego, w kolejności odczytu.
+/// Wszystkie nagłówki dzwoniącego, w kolejności odczytu po tokenie.
 pub const HEADERS: [&str; 3] = [IDENTITY_HEADER, NAMESPACE_HEADER, DELEGATION_HEADER];
+/// Nagłówek z tokenem strażnika.
+pub const TOKEN_HEADER: &str = "aura-guard-token";
+
+/// Długość tokenu strażnika w znakach: 32 bajty jako małe litery szesnastkowe.
+pub const TOKEN_LENGTH: usize = 64;
+
+/// Koperta dzwoniącego: wspólna dla strażnika, który pisze nagłówki, i usługi, która je czyta.
+#[derive(Debug, Clone, PartialEq, Eq, crate::Envelope)]
+#[envelope(kind = "korea_caller")]
+pub struct CallerEnvelope {
+    /// Token strażnika: 64 małe litery szesnastkowe (32 losowe bajty), ten sam w strażniku
+    /// i w usłudze za nim.
+    pub guard_token: GuardToken,
+}
+
+/// Token strażnika: wspólny sekret strażnika i usługi za nim. `Debug` go nie pokazuje.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuardToken(String);
+
+impl std::fmt::Debug for GuardToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GuardToken(..)")
+    }
+}
+
+impl GuardToken {
+    /// Czy `value` to ten token; porównanie w stałym czasie.
+    fn matches(&self, value: &[u8]) -> bool {
+        bool::from(self.0.as_bytes().ct_eq(value))
+    }
+}
+
+impl Value for GuardToken {
+    const KIND: FieldKind = FieldKind::String;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        if text.len() == TOKEN_LENGTH
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(format!(
+                "expected {TOKEN_LENGTH} lowercase hexadecimal characters"
+            ))
+        }
+    }
+}
 
 /// Rodzaj delegacji, którą podpisał dzwoniący.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +129,23 @@ impl Caller {
         })
     }
 
-    /// Dzwoniący z nagłówków, które napisał strażnik.
-    pub fn from_headers(headers: &HeaderMap) -> Result<Self, CallerError> {
+    /// Dzwoniący z nagłówków, które napisał strażnik o tokenie `token`.
+    pub fn from_headers(headers: &HeaderMap, token: &GuardToken) -> Result<Self, CallerError> {
+        let mut tokens = headers.get_all(TOKEN_HEADER).iter();
+        let given = tokens.next().ok_or(CallerError::Missing {
+            header: TOKEN_HEADER,
+        })?;
+        if tokens.next().is_some() {
+            return Err(CallerError::Repeated {
+                header: TOKEN_HEADER,
+            });
+        }
+        if !token.matches(given.as_bytes()) {
+            return Err(CallerError::Invalid {
+                header: TOKEN_HEADER,
+            });
+        }
+
         let identity = single(headers, IDENTITY_HEADER)?;
         let namespace_value = single(headers, NAMESPACE_HEADER)?;
         let delegation = single(headers, DELEGATION_HEADER)?;
@@ -107,8 +181,12 @@ impl Caller {
         self.delegation
     }
 
-    /// Zapisuje trzy nagłówki dzwoniącego w miejsce nagłówków o tych nazwach.
-    pub fn write(&self, headers: &mut HeaderMap) {
+    /// Zapisuje trzy nagłówki dzwoniącego i token strażnika `token` w miejsce nagłówków o tych
+    /// nazwach.
+    pub fn write(&self, headers: &mut HeaderMap, token: &GuardToken) {
+        let value = HeaderValue::from_str(&token.0).expect("a guard token is a header value");
+        headers.insert(HeaderName::from_static(TOKEN_HEADER), value);
+
         for (name, value) in [
             (IDENTITY_HEADER, self.identity()),
             (NAMESPACE_HEADER, self.namespace()),

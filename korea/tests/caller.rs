@@ -1,7 +1,17 @@
 //! Dzwoniący z nagłówków `Aura-Caller-*`, które pisze strażnik (FW-184).
 
 use http::{HeaderMap, HeaderValue};
-use korea::caller::{self, Caller, CallerError, Delegation};
+use korea::caller::{self, Caller, CallerEnvelope, CallerError, Delegation, GuardToken};
+use korea::envelope::{Envelope, Variables};
+
+/// Token tylko do testów.
+const TOKEN: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+fn token() -> GuardToken {
+    CallerEnvelope::read(&Variables::from_pairs([("KOREA_CALLER_GUARD_TOKEN", TOKEN)]))
+        .unwrap()
+        .guard_token
+}
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
@@ -19,17 +29,18 @@ fn complete(identity: &str, namespace: &str) -> HeaderMap {
         ("aura-caller-identity", identity),
         ("aura-caller-namespace", namespace),
         ("aura-caller-delegation", "CLIENT"),
+        ("aura-guard-token", TOKEN),
     ])
 }
 
 #[test]
 fn a_caller_reads_its_three_headers() {
-    let caller = Caller::from_headers(&complete("mania/ala", "mania")).unwrap();
+    let caller = Caller::from_headers(&complete("mania/ala", "mania"), &token()).unwrap();
     assert_eq!(caller.identity(), "mania/ala");
     assert_eq!(caller.namespace(), "mania");
     assert_eq!(caller.delegation(), Delegation::Client);
 
-    let top = Caller::from_headers(&complete("mania", "mania")).unwrap();
+    let top = Caller::from_headers(&complete("mania", "mania"), &token()).unwrap();
     assert_eq!(top.namespace(), "mania");
 }
 
@@ -39,9 +50,9 @@ fn the_guard_writes_what_a_service_reads() {
     assert_eq!(caller.namespace(), "mania");
 
     let mut map = headers(&[("content-type", "application/proto")]);
-    caller.write(&mut map);
-    assert_eq!(Caller::from_headers(&map), Ok(caller));
-    assert_eq!(map.len(), 4);
+    caller.write(&mut map, &token());
+    assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
+    assert_eq!(map.len(), 5);
 }
 
 #[test]
@@ -50,8 +61,8 @@ fn writing_replaces_headers_of_the_same_names() {
     map.append("aura-caller-identity", HeaderValue::from_static("more"));
 
     let caller = Caller::new("mania", Delegation::Client).unwrap();
-    caller.write(&mut map);
-    assert_eq!(Caller::from_headers(&map), Ok(caller));
+    caller.write(&mut map, &token());
+    assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
 }
 
 #[test]
@@ -78,7 +89,16 @@ fn new_refuses_a_name_that_is_not_an_identity_name() {
 #[test]
 fn a_request_without_a_caller_is_refused_by_the_first_missing_header() {
     assert_eq!(
-        Caller::from_headers(&HeaderMap::new()),
+        Caller::from_headers(&HeaderMap::new(), &token()),
+        Err(CallerError::Missing {
+            header: caller::TOKEN_HEADER
+        })
+    );
+
+    let mut map = complete("mania", "mania");
+    map.remove("aura-caller-identity");
+    assert_eq!(
+        Caller::from_headers(&map, &token()),
         Err(CallerError::Missing {
             header: caller::IDENTITY_HEADER
         })
@@ -87,7 +107,7 @@ fn a_request_without_a_caller_is_refused_by_the_first_missing_header() {
     let mut map = complete("mania", "mania");
     map.remove("aura-caller-namespace");
     assert_eq!(
-        Caller::from_headers(&map),
+        Caller::from_headers(&map, &token()),
         Err(CallerError::Missing {
             header: caller::NAMESPACE_HEADER
         })
@@ -96,7 +116,7 @@ fn a_request_without_a_caller_is_refused_by_the_first_missing_header() {
     let mut map = complete("mania", "mania");
     map.remove("aura-caller-delegation");
     assert_eq!(
-        Caller::from_headers(&map),
+        Caller::from_headers(&map, &token()),
         Err(CallerError::Missing {
             header: caller::DELEGATION_HEADER
         })
@@ -110,7 +130,7 @@ fn a_header_given_twice_is_refused() {
         let value = map.get(header).unwrap().clone();
         map.append(header, value);
         assert_eq!(
-            Caller::from_headers(&map),
+            Caller::from_headers(&map, &token()),
             Err(CallerError::Repeated { header }),
             "{header}"
         );
@@ -132,9 +152,10 @@ fn a_value_of_the_wrong_form_is_refused_by_its_header() {
             ("aura-caller-identity", identity),
             ("aura-caller-namespace", namespace),
             ("aura-caller-delegation", delegation),
+            ("aura-guard-token", TOKEN),
         ]);
         assert_eq!(
-            Caller::from_headers(&map),
+            Caller::from_headers(&map, &token()),
             Err(CallerError::Invalid { header }),
             "{identity} {namespace} {delegation}"
         );
@@ -149,7 +170,7 @@ fn a_value_that_is_not_text_is_refused_by_its_header() {
         HeaderValue::from_bytes(b"mani\xc4\x85").unwrap(),
     );
     assert_eq!(
-        Caller::from_headers(&map),
+        Caller::from_headers(&map, &token()),
         Err(CallerError::Invalid {
             header: caller::IDENTITY_HEADER
         })
@@ -159,8 +180,70 @@ fn a_value_that_is_not_text_is_refused_by_its_header() {
 #[test]
 fn an_error_names_the_header_and_never_its_value() {
     let map = complete("mania/sekret", "inna");
-    let error = Caller::from_headers(&map).unwrap_err();
+    let error = Caller::from_headers(&map, &token()).unwrap_err();
     let text = error.to_string();
     assert!(text.contains("Aura-Caller-Namespace"), "{text}");
     assert!(!text.contains("sekret") && !text.contains("inna"), "{text}");
+}
+
+#[test]
+fn only_the_guard_token_lets_caller_headers_through() {
+    let other = "1f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let mut map = complete("mania", "mania");
+    map.insert("aura-guard-token", HeaderValue::from_static(other));
+    let error = Caller::from_headers(&map, &token()).unwrap_err();
+    assert_eq!(
+        error,
+        CallerError::Invalid {
+            header: caller::TOKEN_HEADER
+        }
+    );
+    assert!(error.to_string().contains("Aura-Guard-Token"), "{error}");
+    assert!(!error.to_string().contains(other), "{error}");
+
+    let mut map = complete("mania", "mania");
+    map.append("aura-guard-token", HeaderValue::from_static(TOKEN));
+    assert_eq!(
+        Caller::from_headers(&map, &token()),
+        Err(CallerError::Repeated {
+            header: caller::TOKEN_HEADER
+        })
+    );
+
+    let mut map = complete("mania", "mania");
+    map.insert("aura-guard-token", HeaderValue::from_static("short"));
+    assert_eq!(
+        Caller::from_headers(&map, &token()),
+        Err(CallerError::Invalid {
+            header: caller::TOKEN_HEADER
+        })
+    );
+}
+
+#[test]
+fn a_guard_token_is_64_lowercase_hex_characters_and_never_shown() {
+    let read = |value: &str| {
+        CallerEnvelope::read(&Variables::from_pairs([("KOREA_CALLER_GUARD_TOKEN", value)]))
+    };
+    for bad in [
+        "",
+        &TOKEN[..63],
+        &format!("{TOKEN}0"),
+        &TOKEN.to_uppercase(),
+        &format!("{}g", &TOKEN[..63]),
+    ] {
+        assert!(read(bad).is_err(), "{bad:?}");
+    }
+    assert!(CallerEnvelope::read(&Variables::from_pairs(std::iter::empty())).is_err());
+
+    let shown = format!("{:?}", token());
+    assert!(!shown.contains(TOKEN) && !shown.contains(&TOKEN[..8]), "{shown}");
+}
+
+#[test]
+fn the_guard_token_is_a_caller_header_the_guard_writes() {
+    let caller = Caller::new("mania", Delegation::Client).unwrap();
+    let mut map = HeaderMap::new();
+    caller.write(&mut map, &token());
+    assert_eq!(map.get(caller::TOKEN_HEADER).unwrap(), TOKEN);
 }
