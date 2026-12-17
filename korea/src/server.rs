@@ -1,8 +1,12 @@
 //! Start procesu serwera.
 //!
 //! Serwer odpowiada przez gRPC, gRPC-Web i Connect z jednej obsługi wywołania (FW-62):
-//! `connectrpc` rozpoznaje protokół na tej samej trasie. Każdy serwer ma sondę zdrowia
+//! `connectrpc` rozpoznaje protokół na tej samej trasie. Obsługą są typowane usługi
+//! ([`Server::serve`], [`run`]) albo jeden serwis HTTP, który sam czyta żądania, np. strażnik
+//! ([`Server::serve_http`], [`run_http`]). Każdy serwer ma sondę zdrowia
 //! `grpc.health.v1.Health` (FW-72), a strumienie bez końca trzyma przy życiu keepalive HTTP/2.
+//! Oba rodzaje obsługi korea składa w jeden router i podaje pętli połączeń connectrpc
+//! (`connectrpc::axum::serve`): ten sam sterownik połączeń, keepalive i łagodne zamknięcie.
 //!
 //! Zamknięcie idzie w czterech krokach:
 //! 1. sonda przechodzi na `NOT_SERVING`, a jej strumienie `Watch` to pokazują;
@@ -20,10 +24,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use connectrpc::{BoundServer, ConnectError, Router};
+use std::convert::Infallible;
+
+use axum::response::IntoResponse;
+use connectrpc::server::ConnectionConfig;
+use connectrpc::{ConnectError, Router};
 use connectrpc_health::{Checker, HealthExt, HealthService, StaticChecker, Status, StatusStream};
 use futures::StreamExt;
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tower_service::Service;
 
 use crate::envelope::{Envelope, EnvelopeError, NonZeroDuration};
 
@@ -70,8 +80,9 @@ impl Stopping {
 
 /// Serwer związany z adresem, jeszcze bez obsługi.
 pub struct Server {
-    bound: BoundServer,
+    listener: TcpListener,
     local_addr: SocketAddr,
+    keepalive: Duration,
     notice: Duration,
     grace: Duration,
     stopping: Stopping,
@@ -95,16 +106,16 @@ impl Server {
             address: envelope.listen,
             reason,
         };
-        let bound = connectrpc::Server::bind(envelope.listen)
+        let listener = TcpListener::bind(envelope.listen)
             .await
-            .map_err(|source| bind_error(source.to_string()))?
-            .with_http2_keepalive_interval(envelope.http2_keepalive.get());
-        let local_addr = bound
+            .map_err(|source| bind_error(source.to_string()))?;
+        let local_addr = listener
             .local_addr()
             .map_err(|source| bind_error(source.to_string()))?;
         Ok(Self {
-            bound,
+            listener,
             local_addr,
+            keepalive: envelope.http2_keepalive.get(),
             notice: envelope.shutdown_notice.get(),
             grace: envelope.shutdown_grace,
             stopping: Stopping::default(),
@@ -130,6 +141,46 @@ impl Server {
         services: &[&str],
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
+        let (statuses, router) = self.health(router, services);
+        self.serve_app(router.into_axum_router(), statuses, shutdown)
+            .await
+    }
+
+    /// Obsługuje każde żądanie przez `service`, poza sondą zdrowia, aż `shutdown` się spełni,
+    /// i zamyka się tak jak [`Server::serve`]. `service` sam czyta żądanie i odpowiada w jego
+    /// protokole; ciało żądania ma typ, który daje mu serwer. `services` to nazwy dla sondy.
+    pub async fn serve_http<S>(
+        self,
+        service: S,
+        services: &[&str],
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServerError>
+    where
+        S: Service<http::Request<axum::body::Body>, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Response: IntoResponse,
+        S::Future: Send + 'static,
+    {
+        let (statuses, health) = self.health(Router::new(), services);
+        let methods: Vec<String> = health
+            .methods()
+            .map(|method| format!("/{method}"))
+            .collect();
+        let health = health.into_axum_service();
+        let app = methods
+            .iter()
+            .fold(axum::Router::new(), |app, path| {
+                app.route_service(path, health.clone())
+            })
+            .fallback_service(service);
+        self.serve_app(app, statuses, shutdown).await
+    }
+
+    /// Sonda zdrowia dla `services`, zarejestrowana w `router` z jej limitami żądań.
+    fn health(&self, router: Router, services: &[&str]) -> (Arc<StaticChecker>, Router) {
         let statuses = Arc::new(StaticChecker::with_services(services.iter().copied()));
         let health = Arc::new(HealthService::new(Health {
             statuses: Arc::clone(&statuses),
@@ -139,11 +190,23 @@ impl Server {
             health.register(router),
             connectrpc_health::request_limits(),
         );
+        (statuses, router)
+    }
 
+    /// Obsługuje `app` w pętli połączeń connectrpc i zamyka się w krokach z opisu modułu.
+    async fn serve_app(
+        self,
+        app: axum::Router,
+        statuses: Arc<StaticChecker>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServerError> {
         let token = self.stopping.token.clone();
-        let serving = self
-            .bound
-            .serve_with_graceful_shutdown(router, token.clone().cancelled_owned());
+        let serving = connectrpc::axum::serve(self.listener, app)
+            .with_connection_config(
+                ConnectionConfig::new().with_http2_keepalive_interval(self.keepalive),
+            )
+            .with_graceful_shutdown(token.clone().cancelled_owned());
+        let serving = std::future::IntoFuture::into_future(serving);
         tokio::pin!(serving);
 
         let notice = self.notice;
@@ -200,6 +263,39 @@ pub async fn run(
     services: impl FnOnce(Stopping) -> Router,
     names: &[&str],
 ) -> Result<(), ServerError> {
+    run_with(names, |server, shutdown| async move {
+        let router = services(server.stopping());
+        server.serve(router, names, shutdown).await
+    })
+    .await
+}
+
+/// Proces serwera z jednym serwisem HTTP ([`Server::serve_http`]), np. strażnika: ta sama
+/// koperta, dziennik, sygnały i sonda co [`run`]. `service` dostaje sygnał zamykania; `names`
+/// to nazwy dla sondy.
+pub async fn run_http<S>(
+    service: impl FnOnce(Stopping) -> S,
+    names: &[&str],
+) -> Result<(), ServerError>
+where
+    S: Service<http::Request<axum::body::Body>, Error = Infallible> + Clone + Send + Sync + 'static,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+{
+    run_with(names, |server, shutdown| async move {
+        let service = service(server.stopping());
+        server.serve_http(service, names, shutdown).await
+    })
+    .await
+}
+
+/// Wspólny przebieg procesu: koperta, dziennik, sygnały, wiązanie; `serve` obsługuje do
+/// pierwszego sygnału, a drugi kończy proces od razu.
+async fn run_with<F, Fut>(names: &[&str], serve: F) -> Result<(), ServerError>
+where
+    F: FnOnce(Server, Shutdown) -> Fut,
+    Fut: Future<Output = Result<(), ServerError>>,
+{
     let envelope = ServerEnvelope::from_env()?;
     let filter = tracing_subscriber::EnvFilter::try_new(&envelope.log).map_err(|error| {
         EnvelopeError::Invalid {
@@ -215,7 +311,6 @@ pub async fn run(
 
     let mut signals = Signals::install()?;
     let server = Server::bind(&envelope).await?;
-    let router = services(server.stopping());
     tracing::info!(address = %server.local_addr(), services = ?names, "serving");
 
     let (first, first_received) = tokio::sync::oneshot::channel::<()>();
@@ -224,16 +319,19 @@ pub async fn run(
         let _ = first.send(());
         signals.next().await;
     };
-    let shutdown = async move {
+    let shutdown: Shutdown = Box::pin(async move {
         let _ = first_received.await;
-    };
+    });
     tokio::select! {
-        served = server.serve(router, names, shutdown) => served?,
+        served = serve(server, shutdown) => served?,
         () = forced => return Err(ServerError::Forced),
     }
     tracing::info!("stopped");
     Ok(())
 }
+
+/// Pierwszy sygnał zamknięcia.
+type Shutdown = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// SIGTERM i SIGINT jako jeden ciąg sygnałów.
 struct Signals {

@@ -1,0 +1,112 @@
+//! Serwer z jednym serwisem HTTP (`Server::serve_http`): serwis dostaje każde żądanie poza
+//! sondą zdrowia, sonda działa jak przy typowanych usługach, a zamknięcie jest łagodne.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::convert::Infallible;
+use std::future::Ready;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use connectrpc::Protocol;
+use connectrpc::client::{ClientConfig, ClientTransport, HttpClient, full_body};
+use connectrpc_health::wire::{HealthCheckRequest, ServingStatus};
+use http_body_util::BodyExt;
+use korea::envelope::{Envelope, Variables};
+use korea::server::{Server, ServerEnvelope};
+
+/// Serwis, który odpowiada metodą, ścieżką i ciałem żądania.
+#[derive(Clone)]
+struct Mirror;
+
+impl<B> tower_service::Service<http::Request<B>> for Mirror
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+{
+    type Response = http::Response<String>;
+    type Error = Infallible;
+    type Future = Ready<Result<Self::Response, Infallible>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let line = format!("{} {}", request.method(), request.uri().path());
+        std::future::ready(Ok(http::Response::new(line)))
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_http_service_gets_every_request_but_the_health_probe() {
+    let envelope = ServerEnvelope::read(&Variables::from_pairs([
+        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+        ("KOREA_SERVER_SHUTDOWN_NOTICE", "100ms"),
+    ]))
+    .unwrap();
+    let server = Server::bind(&envelope).await.unwrap();
+    let uri: http::Uri = format!("http://{}", server.local_addr()).parse().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(
+        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
+            let _ = stopped.await;
+        }),
+    );
+
+    let client = HttpClient::plaintext();
+    for path in [
+        "/xboards.echo.v1.Echo/Say",
+        "/",
+        "/grpc.health.v1.Health/Other",
+    ] {
+        let request = http::Request::post(format!("{uri}{}", &path[1..]))
+            .body(full_body(Bytes::from_static(b"body")))
+            .unwrap();
+        let response = tokio::time::timeout(PATIENCE, client.send(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, format!("POST {path}").as_bytes(), "{path}");
+    }
+
+    let connection = connectrpc::client::Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .unwrap()
+        .shared(4);
+    let grpc = connectrpc_health::HealthClient::new(
+        connection,
+        ClientConfig::new(uri.clone()).with_protocol(Protocol::Grpc),
+    );
+    let connect = connectrpc_health::HealthClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(uri.clone()).with_protocol(Protocol::Connect),
+    );
+    for service in ["", "aura.test.v1.Test"] {
+        let request = || HealthCheckRequest {
+            service: service.to_owned(),
+        };
+        let statuses = [
+            tokio::time::timeout(PATIENCE, grpc.check(request())).await,
+            tokio::time::timeout(PATIENCE, connect.check(request())).await,
+        ];
+        for status in statuses {
+            let status = status.unwrap().unwrap().into_owned().status;
+            assert_eq!(
+                status.to_i32(),
+                ServingStatus::SERVING as i32,
+                "{service:?}"
+            );
+        }
+    }
+
+    drop(stop);
+    tokio::time::timeout(PATIENCE, served)
+        .await
+        .expect("the server stops in time")
+        .unwrap()
+        .expect("the server stops without an error");
+}

@@ -8,22 +8,24 @@ publish.workspace = true
 
 [dependencies]
 connectrpc = { workspace = true }
+http = { workspace = true }
 korea-macros = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-connectrpc = { workspace = true, features = ["client", "server"] }
+axum = { workspace = true }
+connectrpc = { workspace = true, features = ["axum", "client", "server"] }
 connectrpc-health = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-util = { workspace = true }
+tower-service = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bytes = { workspace = true }
 futures = { workspace = true }
-http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 js-sys = { workspace = true }
@@ -34,7 +36,11 @@ wasm-streams = { workspace = true }
 web-sys = { workspace = true, features = ["Headers", "ReadableStream", "Request", "RequestInit", "Response"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+bytes = { workspace = true }
+connectrpc-health = { workspace = true, features = ["client"] }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

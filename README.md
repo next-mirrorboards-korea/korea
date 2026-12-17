@@ -3,12 +3,29 @@
 Biblioteki usług Rust w workspace mirrorboards.
 
 - `korea`: koperta konfiguracji (`Envelope`: pola ze zmiennych środowiska `RODZAJ_POLE`),
-  start serwera (`korea::server`: gRPC, gRPC-Web i Connect z jednej obsługi, sonda zdrowia,
-  zamykanie w krokach) i transport Fetch dla klientów `wasm32` (`korea::fetch`).
+  start serwera (`korea::server`), dzwoniący z nagłówków `Aura-Caller-*` (`korea::caller`)
+  i transport Fetch dla klientów `wasm32` (`korea::fetch`).
 - `korea-macros`: `#[derive(Envelope)]`.
 - `korea-build`: `build.rs` dla crate'ów z kodem z proto. Buduje graf z `buf.yaml` w korzeniu
   workspace'u przypiętym `buf` (skrypt `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231)
   i generuje kod `connectrpc` dla wskazanych plików.
+
+## Serwer
+
+`korea::server::run` uruchamia proces z typowanymi usługami (`connectrpc::Router`): gRPC,
+gRPC-Web i Connect z jednej obsługi. `korea::server::run_http` uruchamia proces z jednym
+serwisem HTTP (`tower_service::Service`), który sam czyta żądania, np. strażnika: dostaje każde
+żądanie poza sondą zdrowia. Oba mają tę samą kopertę, dziennik, sygnały, sondę
+`grpc.health.v1.Health` i zamykanie w krokach. Korea składa obsługę w jeden router (axum tylko
+jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc::axum::serve`).
+
+## Dzwoniący
+
+Strażnik usuwa nagłówki `Aura-Caller-*` od klienta i pisze trzy swoje (FW-184):
+`Aura-Caller-Identity` (pełna nazwa, np. `mania/ala`), `Aura-Caller-Namespace` (przestrzeń, np.
+`mania`) i `Aura-Caller-Delegation` (rodzaj delegacji, np. `CLIENT`). `korea::caller::Caller`
+pisze je (`write`) i czyta (`from_headers`) ściśle: brak nagłówka, nagłówek dwa razy albo zła
+postać to błąd, który nazywa nagłówek, nigdy jego wartość.
 
 ## Koperta serwera
 
