@@ -7,7 +7,8 @@ Biblioteki usług Rust w workspace mirrorboards.
   zamykanie w krokach) i transport Fetch dla klientów `wasm32` (`korea::fetch`).
 - `korea-macros`: `#[derive(Envelope)]`.
 - `korea-build`: `build.rs` dla crate'ów z kodem z proto. Buduje graf z `buf.yaml` w korzeniu
-  workspace'u przypiętym `go tool buf` i generuje kod `connectrpc` dla wskazanych plików.
+  workspace'u przypiętym `buf` (skrypt `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231)
+  i generuje kod `connectrpc` dla wskazanych plików.
 
 ## Koperta serwera
 

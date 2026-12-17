@@ -1,7 +1,7 @@
 //! Generowanie kodu usług z proto w `build.rs` (FW-225).
 //!
-//! Deskryptory buduje przypięty `buf` z jednego grafu proto workspace'u (`go tool buf build`,
-//! FW-231, AF-Q150), a `connectrpc-build` robi z nich typy `buffa`, trait serwera i klienta.
+//! Deskryptory buduje przypięty `buf` z jednego grafu proto workspace'u (skrypt
+//! `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231, AF-Q150), a `connectrpc-build` robi z nich typy `buffa`, trait serwera i klienta.
 //! Wygenerowany kod włącza się makrem `connectrpc::include_generated!()`.
 //!
 //! ```ignore
@@ -55,6 +55,7 @@ impl Graph {
             "buf.yaml",
             "go.work",
             "toolkit/toolkit-proto/proto-toolchain/go.mod",
+            TOOL,
         ] {
             println!("cargo:rerun-if-changed={}", root.join(path).display());
         }
@@ -93,17 +94,20 @@ impl std::fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// Skrypt, który uruchamia przypięte narzędzia proto poza `go.work` (FW-231).
+const TOOL: &str = "toolkit/toolkit-proto/proto-toolchain/tool";
+
 /// Przypięty `buf` uruchomiony w korzeniu workspace'u; zwraca standardowe wyjście.
 fn buf(root: &Path, args: &[&str]) -> Result<String, BuildError> {
-    let output = Command::new("go")
+    let output = Command::new(root.join(TOOL))
         .current_dir(root)
-        .args(["tool", "buf"])
+        .arg("buf")
         .args(args)
         .output()
-        .map_err(|error| BuildError(format!("cannot run go tool buf: {error}")))?;
+        .map_err(|error| BuildError(format!("cannot run {TOOL} buf: {error}")))?;
     if !output.status.success() {
         return Err(BuildError(format!(
-            "go tool buf {} failed: {}",
+            "{TOOL} buf {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
         )));
