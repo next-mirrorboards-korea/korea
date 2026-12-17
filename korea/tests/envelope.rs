@@ -1,6 +1,7 @@
 //! Koperta konfiguracji: pola z derive, odczyt ze zmiennych, błędy z nazwą zmiennej.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use korea::envelope::{Envelope, EnvelopeError, Field, FieldKind, Variables};
 
@@ -99,7 +100,7 @@ fn set_variables_win_over_defaults() {
 }
 
 #[test]
-fn a_missing_required_variable_is_named() {
+fn a_blank_required_variable_counts_as_missing_and_is_named() {
     let empty = Variables::from_pairs([("PROBE_SERVICE_NAME", "  ")]);
 
     assert_eq!(
@@ -128,4 +129,72 @@ fn an_invalid_value_is_named_with_the_reason() {
             reason: "expected true or false".to_owned(),
         })
     );
+}
+
+#[test]
+fn an_absent_required_variable_is_named() {
+    assert_eq!(
+        ProbeEnvelope::read(&Variables::default()),
+        Err(EnvelopeError::Missing {
+            variable: "PROBE_SERVICE_NAME".to_owned()
+        })
+    );
+}
+
+#[test]
+fn durations_take_a_unit() {
+    /// Koperta z czasem.
+    #[derive(Debug, PartialEq, Eq, korea::Envelope)]
+    #[envelope(kind = "probe_timer")]
+    struct TimerEnvelope {
+        /// Czas.
+        #[field(default = "10s")]
+        wait: Duration,
+    }
+    let read = |text: &str| {
+        TimerEnvelope::read(&Variables::from_pairs([("PROBE_TIMER_WAIT", text)]))
+            .map(|envelope| envelope.wait)
+    };
+
+    assert_eq!(TimerEnvelope::FIELDS[0].kind, FieldKind::Duration);
+    assert_eq!(
+        TimerEnvelope::read(&Variables::default()).map(|envelope| envelope.wait),
+        Ok(Duration::from_secs(10))
+    );
+    assert_eq!(read("250ms"), Ok(Duration::from_millis(250)));
+    assert_eq!(read("2m"), Ok(Duration::from_secs(120)));
+    for invalid in ["10", "s", "1.5s", "10h", "-1s"] {
+        assert!(
+            matches!(read(invalid), Err(EnvelopeError::Invalid { .. })),
+            "{invalid} is refused"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn variables_that_are_not_utf8_are_skipped() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let not_utf8 = || OsString::from_vec(vec![0x66, 0x6f, 0x80]);
+
+    let variables = Variables::from_os_pairs([
+        (OsString::from("PROBE_SERVICE_NAME"), OsString::from("echo")),
+        (OsString::from("PROBE_SERVICE_DATA_DIR"), not_utf8()),
+        (not_utf8(), OsString::from("anything")),
+    ]);
+
+    assert_eq!(
+        ProbeEnvelope::read(&variables).map(|envelope| envelope.data_dir),
+        Ok(None)
+    );
+}
+
+#[test]
+fn debug_shows_names_and_never_values() {
+    let variables = Variables::from_pairs([("PROBE_SERVICE_NAME", "do-not-print")]);
+
+    let shown = format!("{variables:?}");
+    assert!(shown.contains("PROBE_SERVICE_NAME"));
+    assert!(!shown.contains("do-not-print"));
 }

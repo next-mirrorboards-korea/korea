@@ -38,7 +38,8 @@ fn try_compile(files: &[&str]) -> Result<(), String> {
         &["build", "--as-file-descriptor-set", "-o", &descriptors_arg],
     )?;
 
-    // Zmiana dowolnego pliku grafu, grafu albo wersji narzędzi buduje kod od nowa.
+    // Zmiana grafu, wersji narzędzi albo czegokolwiek w katalogu modułu (także nowy plik proto)
+    // buduje kod od nowa: Cargo sprawdza katalog razem z zawartością.
     for path in [
         "buf.yaml",
         "go.work",
@@ -46,7 +47,7 @@ fn try_compile(files: &[&str]) -> Result<(), String> {
     ] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
-    for path in buf(&root, &["ls-files"])?.lines() {
+    for path in buf(&root, &["config", "ls-modules"])?.lines() {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
 

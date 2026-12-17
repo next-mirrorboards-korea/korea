@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Koperta: konfiguracja czytana w całości albo wcale.
 pub trait Envelope: Sized {
@@ -64,6 +65,8 @@ pub enum FieldKind {
     SocketAddress,
     /// Ścieżka w systemie plików.
     Path,
+    /// Czas: liczba z jednostką `ms`, `s` albo `m`, np. `500ms`, `10s`.
+    Duration,
 }
 
 /// Typ pola koperty: rodzaj i parser.
@@ -142,6 +145,29 @@ impl Value for PathBuf {
     }
 }
 
+impl Value for Duration {
+    const KIND: FieldKind = FieldKind::Duration;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let unit_at = text
+            .find(|character: char| !character.is_ascii_digit())
+            .ok_or("expected a unit: ms, s or m")?;
+        let (number, unit) = text.split_at(unit_at);
+        let number: u64 = number
+            .parse()
+            .map_err(|_| "expected a whole number before the unit".to_owned())?;
+        match unit {
+            "ms" => Ok(Duration::from_millis(number)),
+            "s" => Ok(Duration::from_secs(number)),
+            "m" => number
+                .checked_mul(60)
+                .map(Duration::from_secs)
+                .ok_or_else(|| "too long".to_owned()),
+            _ => Err("expected a unit: ms, s or m".to_owned()),
+        }
+    }
+}
+
 impl<T: Value> Value for Option<T> {
     const KIND: FieldKind = T::KIND;
     const OPTIONAL: bool = true;
@@ -156,16 +182,29 @@ impl<T: Value> Value for Option<T> {
 }
 
 /// Zmienne, z których czyta się koperty: środowisko procesu albo mapa w teście.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Variables {
     values: BTreeMap<String, String>,
 }
 
 impl Variables {
-    /// Zmienne środowiska procesu; zmienne, które nie są UTF-8, pomija.
+    /// Zmienne środowiska procesu, przez [`Variables::from_os_pairs`].
     pub fn from_env() -> Self {
+        Self::from_os_pairs(std::env::vars_os())
+    }
+
+    /// Zmienne z par systemowych. Parę, której nazwa albo wartość nie jest UTF-8, pomija:
+    /// żadne pole koperty jej nie przeczyta.
+    pub fn from_os_pairs(
+        pairs: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Self {
         Self {
-            values: std::env::vars().collect(),
+            values: pairs
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect(),
         }
     }
 
@@ -196,6 +235,16 @@ impl Variables {
             }
             None => T::missing().ok_or(EnvelopeError::Missing { variable }),
         }
+    }
+}
+
+/// Same nazwy: wartości środowiska nie trafiają do dziennika.
+impl std::fmt::Debug for Variables {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Variables")
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
     }
 }
 
