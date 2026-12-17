@@ -9,6 +9,7 @@
 //! a typ odwołania przychodzi razem z usługą kluczy.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -168,6 +169,30 @@ impl Value for Duration {
     }
 }
 
+/// Czas większy od zera, np. odstęp pingów albo pauza, która musi trwać.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonZeroDuration(Duration);
+
+impl NonZeroDuration {
+    /// Czas, jeśli jest większy od zera.
+    pub fn new(duration: Duration) -> Option<Self> {
+        (!duration.is_zero()).then_some(Self(duration))
+    }
+
+    /// Sam czas.
+    pub fn get(self) -> Duration {
+        self.0
+    }
+}
+
+impl Value for NonZeroDuration {
+    const KIND: FieldKind = FieldKind::Duration;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        Self::new(Duration::parse(text)?).ok_or_else(|| "must be greater than zero".to_owned())
+    }
+}
+
 impl<T: Value> Value for Option<T> {
     const KIND: FieldKind = T::KIND;
     const OPTIONAL: bool = true;
@@ -184,7 +209,7 @@ impl<T: Value> Value for Option<T> {
 /// Zmienne, z których czyta się koperty: środowisko procesu albo mapa w teście.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Variables {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, OsString>,
 }
 
 impl Variables {
@@ -193,17 +218,14 @@ impl Variables {
         Self::from_os_pairs(std::env::vars_os())
     }
 
-    /// Zmienne z par systemowych. Parę, której nazwa albo wartość nie jest UTF-8, pomija:
-    /// żadne pole koperty jej nie przeczyta.
-    pub fn from_os_pairs(
-        pairs: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-    ) -> Self {
+    /// Zmienne z par systemowych. Zmienną, której nazwa nie jest UTF-8, pomija: żadne pole
+    /// koperty jej nie przeczyta. Wartość spoza UTF-8 zostaje: pole, które ją czyta, kończy się
+    /// [`EnvelopeError::Invalid`] z nazwą zmiennej.
+    pub fn from_os_pairs(pairs: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         Self {
             values: pairs
                 .into_iter()
-                .filter_map(|(name, value)| {
-                    Some((name.into_string().ok()?, value.into_string().ok()?))
-                })
+                .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
                 .collect(),
         }
     }
@@ -213,7 +235,7 @@ impl Variables {
         Self {
             values: pairs
                 .into_iter()
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .map(|(name, value)| (name.to_owned(), OsString::from(value)))
                 .collect(),
         }
     }
@@ -222,12 +244,17 @@ impl Variables {
     /// zmienna liczy się jak brak zmiennej.
     pub fn value<T: Value>(&self, kind: &str, field: &Field) -> Result<T, EnvelopeError> {
         let variable = field.variable(kind);
-        let text = self
-            .values
-            .get(&variable)
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
-            .or(field.default);
+        let set = match self.values.get(&variable).map(|value| value.to_str()) {
+            None => None,
+            Some(Some(text)) => Some(text.trim()),
+            Some(None) => {
+                return Err(EnvelopeError::Invalid {
+                    variable,
+                    reason: "the value is not UTF-8".to_owned(),
+                });
+            }
+        };
+        let text = set.filter(|text| !text.is_empty()).or(field.default);
 
         match text {
             Some(text) => {

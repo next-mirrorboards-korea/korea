@@ -25,7 +25,7 @@ use connectrpc_health::{Checker, HealthExt, HealthService, StaticChecker, Status
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::envelope::{Envelope, EnvelopeError};
+use crate::envelope::{Envelope, EnvelopeError, NonZeroDuration};
 
 /// Koperta serwera.
 #[derive(Debug, Clone, PartialEq, Eq, crate::Envelope)]
@@ -38,15 +38,16 @@ pub struct ServerEnvelope {
     /// `info,connectrpc=debug`.
     #[field(default = "info")]
     pub log: String,
-    /// Czas między przejściem sondy na `NOT_SERVING` a początkiem zamykania.
+    /// Czas między przejściem sondy na `NOT_SERVING` a początkiem zamykania; większy od zera,
+    /// żeby strumienie `Watch` sondy zdążyły pokazać `NOT_SERVING`.
     #[field(default = "1s")]
-    pub shutdown_notice: Duration,
+    pub shutdown_notice: NonZeroDuration,
     /// Najdłuższe czekanie na trwające wywołania przy zamykaniu.
     #[field(default = "10s")]
     pub shutdown_grace: Duration,
-    /// Odstęp pingów HTTP/2, które trzymają przy życiu długie strumienie.
+    /// Odstęp pingów HTTP/2, które trzymają przy życiu długie strumienie; większy od zera.
     #[field(default = "20s")]
-    pub http2_keepalive: Duration,
+    pub http2_keepalive: NonZeroDuration,
 }
 
 /// Sygnał zamykania dla usług: spełnia się, gdy serwer zaczyna kończyć wywołania.
@@ -97,14 +98,14 @@ impl Server {
         let bound = connectrpc::Server::bind(envelope.listen)
             .await
             .map_err(|source| bind_error(source.to_string()))?
-            .with_http2_keepalive_interval(envelope.http2_keepalive);
+            .with_http2_keepalive_interval(envelope.http2_keepalive.get());
         let local_addr = bound
             .local_addr()
             .map_err(|source| bind_error(source.to_string()))?;
         Ok(Self {
             bound,
             local_addr,
-            notice: envelope.shutdown_notice,
+            notice: envelope.shutdown_notice.get(),
             grace: envelope.shutdown_grace,
             stopping: Stopping::default(),
         })

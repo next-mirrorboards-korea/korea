@@ -163,6 +163,7 @@ fn durations_take_a_unit() {
     );
     assert_eq!(read("250ms"), Ok(Duration::from_millis(250)));
     assert_eq!(read("2m"), Ok(Duration::from_secs(120)));
+    assert_eq!(read("0s"), Ok(Duration::ZERO));
     for invalid in ["10", "s", "1.5s", "10h", "-1s"] {
         assert!(
             matches!(read(invalid), Err(EnvelopeError::Invalid { .. })),
@@ -173,20 +174,30 @@ fn durations_take_a_unit() {
 
 #[cfg(unix)]
 #[test]
-fn variables_that_are_not_utf8_are_skipped() {
+fn names_that_are_not_utf8_are_skipped_and_values_that_are_not_utf8_are_invalid() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     let not_utf8 = || OsString::from_vec(vec![0x66, 0x6f, 0x80]);
 
-    let variables = Variables::from_os_pairs([
+    let unreadable_name = Variables::from_os_pairs([
         (OsString::from("PROBE_SERVICE_NAME"), OsString::from("echo")),
-        (OsString::from("PROBE_SERVICE_DATA_DIR"), not_utf8()),
         (not_utf8(), OsString::from("anything")),
     ]);
-
     assert_eq!(
-        ProbeEnvelope::read(&variables).map(|envelope| envelope.data_dir),
-        Ok(None)
+        ProbeEnvelope::read(&unreadable_name).map(|envelope| envelope.name),
+        Ok("echo".to_owned())
+    );
+
+    let unreadable_value = Variables::from_os_pairs([
+        (OsString::from("PROBE_SERVICE_NAME"), OsString::from("echo")),
+        (OsString::from("PROBE_SERVICE_DATA_DIR"), not_utf8()),
+    ]);
+    assert_eq!(
+        ProbeEnvelope::read(&unreadable_value),
+        Err(EnvelopeError::Invalid {
+            variable: "PROBE_SERVICE_DATA_DIR".to_owned(),
+            reason: "the value is not UTF-8".to_owned(),
+        })
     );
 }
 
