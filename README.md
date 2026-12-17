@@ -21,7 +21,7 @@ jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc:
 
 ## Dzwoniący
 
-Strażnik usuwa nagłówki `Aura-Caller-*` od klienta i pisze trzy swoje (FW-184):
+Strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego i pisze trzy swoje (FW-184):
 `Aura-Caller-Identity` (pełna nazwa, np. `mania/ala`), `Aura-Caller-Namespace` (przestrzeń, np.
 `mania`) i `Aura-Caller-Delegation` (rodzaj delegacji, np. `CLIENT`). `korea::caller::Caller`
 pisze je (`write`) i czyta (`from_headers`) ściśle: brak nagłówka, nagłówek dwa razy albo zła

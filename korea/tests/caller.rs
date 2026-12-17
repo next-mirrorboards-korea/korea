@@ -164,18 +164,3 @@ fn an_error_names_the_header_and_never_its_value() {
     assert!(text.contains("Aura-Caller-Namespace"), "{text}");
     assert!(!text.contains("sekret") && !text.contains("inna"), "{text}");
 }
-
-#[test]
-fn caller_headers_are_every_header_with_the_prefix() {
-    for header in caller::HEADERS {
-        assert!(caller::is_caller_header(&http::HeaderName::from_static(
-            header
-        )));
-    }
-    assert!(caller::is_caller_header(&http::HeaderName::from_static(
-        "aura-caller-anything"
-    )));
-    assert!(!caller::is_caller_header(&http::HeaderName::from_static(
-        "aura-signature"
-    )));
-}

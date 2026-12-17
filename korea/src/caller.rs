@@ -26,9 +26,6 @@ pub const DELEGATION_HEADER: &str = "aura-caller-delegation";
 /// Wszystkie nagłówki dzwoniącego, w kolejności odczytu.
 pub const HEADERS: [&str; 3] = [IDENTITY_HEADER, NAMESPACE_HEADER, DELEGATION_HEADER];
 
-/// Przedrostek nagłówków dzwoniącego: strażnik usuwa każdy taki nagłówek od klienta.
-const PREFIX: &str = "aura-caller-";
-
 /// Rodzaj delegacji, którą podpisał dzwoniący.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delegation {
@@ -122,11 +119,6 @@ impl Caller {
             headers.insert(HeaderName::from_static(name), value);
         }
     }
-}
-
-/// Mówi, czy `name` jest nagłówkiem dzwoniącego (`Aura-Caller-*`), także nieznanym.
-pub fn is_caller_header(name: &HeaderName) -> bool {
-    name.as_str().starts_with(PREFIX)
 }
 
 /// Odmowa odczytu dzwoniącego; nazywa nagłówek, nigdy jego wartości.
