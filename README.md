@@ -19,6 +19,17 @@ serwisem HTTP (`tower_service::Service`), który sam czyta żądania, np. straż
 `grpc.health.v1.Health` i zamykanie w krokach. Korea składa obsługę w jeden router (axum tylko
 jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc::axum::serve`).
 
+Unarna odpowiedź Connect ma dokładny `Content-Length`, inaczej strażnik odmawia (FW-294): bez
+długości strażnik nie zna rozmiaru wiadomości, zanim ją przekaże. connectrpc trzyma ciało takiej
+odpowiedzi w pamięci w całości, ale nie podaje jego długości, więc `run` (warstwa w
+`Server::serve`) dopisuje ją do każdej unarnej odpowiedzi Connect (`application/proto`,
+`application/json`). Strumienie i gRPC mają koperty z długością i zostają bez zmian. Usługa spoza
+Korei musi spełniać to samo.
+
+`Server::serve` nie zna żadnej kompresji (jawnie pusty `CompressionRegistry`, FW-294): spakowane
+żądanie dostaje `unimplemented`, a odpowiedzi idą bez kompresji. Cechy kompresji connectrpc wracają
+do grafu przez unifikację cech, więc lista cech o tym nie decyduje.
+
 ## Dzwoniący
 
 Strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego i pisze trzy swoje (FW-184):

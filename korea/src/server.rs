@@ -16,6 +16,10 @@
 //!    a serwer przestaje przyjmować połączenia i czeka na trwające wywołania;
 //! 4. po `shutdown_grace` zamknięcie przegrywa z [`ServerError::DrainTimeout`].
 //!
+//! Unarna odpowiedź Connect typowanej usługi ma dokładny `Content-Length`: strażnik aury odmawia
+//! unarnej odpowiedzi bez niego, bo inaczej nie zna rozmiaru wiadomości przed jej przekazaniem
+//! (FW-294). Ciało takiej odpowiedzi connectrpc trzyma i tak w pamięci w całości.
+//!
 //! W [`run`] drugi SIGTERM albo SIGINT w trakcie zamykania kończy proces od razu.
 
 use std::future::Future;
@@ -27,11 +31,13 @@ use std::time::Duration;
 
 use std::convert::Infallible;
 
-use axum::response::IntoResponse;
+use axum::body::Body;
+use axum::response::{IntoResponse, Response};
 use connectrpc::server::ConnectionConfig;
 use connectrpc::{ConnectError, Router};
 use connectrpc_health::{Checker, HealthExt, HealthService, StaticChecker, Status, StatusStream};
 use futures::StreamExt;
+use http::{HeaderValue, StatusCode, header};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
@@ -148,8 +154,14 @@ impl Server {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
         let (statuses, router) = self.health(router, services);
-        self.serve_app(router.into_axum_router(), statuses, shutdown)
-            .await
+        // Bez kompresji w obie strony (FW-294): rejestr pusty jawnie, bo cechy kompresji connectrpc
+        // wracają do grafu przez unifikację cech (`connectrpc-health` bierze domyślne).
+        let service = connectrpc::ConnectRpcService::new(router)
+            .with_compression(connectrpc::CompressionRegistry::new());
+        let app = axum::Router::new()
+            .fallback_service(service)
+            .layer(axum::middleware::map_response(exact_length));
+        self.serve_app(app, statuses, shutdown).await
     }
 
     /// Obsługuje każde żądanie przez `service`, poza sondą zdrowia, aż `shutdown` się spełni,
@@ -234,6 +246,40 @@ impl Server {
         match tokio::time::timeout(self.grace, serving).await {
             Ok(served) => served.map_err(serve_error),
             Err(_) => Err(ServerError::DrainTimeout { grace: self.grace }),
+        }
+    }
+}
+
+/// `response` z dokładnym `Content-Length`, gdy to unarna odpowiedź Connect (`application/proto`
+/// albo `application/json`) bez niego. Strumienie i odpowiedzi gRPC zostają bez zmian.
+async fn exact_length(response: Response) -> Response {
+    let unary = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|base| base == "application/proto" || base == "application/json");
+    if !unary || response.headers().contains_key(header::CONTENT_LENGTH) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => {
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the body of a unary answer did not come whole");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
