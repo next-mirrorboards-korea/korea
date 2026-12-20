@@ -7,7 +7,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+buffa-build = { workspace = true }
 connectrpc-build = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

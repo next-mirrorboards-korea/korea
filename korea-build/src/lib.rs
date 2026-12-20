@@ -4,6 +4,12 @@
 //! `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231, AF-Q150), a `connectrpc-build` robi z nich typy `buffa`, trait serwera i klienta.
 //! Wygenerowany kod włącza się makrem `connectrpc::include_generated!()`.
 //!
+//! [`compile_messages`] generuje same typy wiadomości `buffa` (z widokami i JSON, jak przy
+//! usługach), bez traitów usług, klientów i impli `connectrpc`: dla crate'ów, które mają
+//! budować się bez stosu RPC (np. do przeglądarki, FW-293). Wynik ma te same ścieżki modułów
+//! i ten sam plik dołączany, więc crate wybiera tryb w `build.rs`, a włącza kod jednym
+//! `include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"))`.
+//!
 //! ```ignore
 //! // build.rs
 //! fn main() {
@@ -28,6 +34,15 @@ pub fn compile(files: &[&str]) {
     }
 }
 
+/// Generuje same typy wiadomości dla plików proto podanych ścieżką w grafie, bez usług
+/// (zob. [`Graph::generate_messages`]). Każdy błąd przerywa budowanie z opisem.
+pub fn compile_messages(files: &[&str]) {
+    let generated = Graph::build().and_then(|graph| graph.generate_messages(files));
+    if let Err(error) = generated {
+        panic!("korea-build: {error}");
+    }
+}
+
 /// Graf proto workspace'u zbudowany do `OUT_DIR` crate'a, który się buduje.
 #[derive(Debug, Clone)]
 pub struct Graph {
@@ -42,12 +57,17 @@ impl Graph {
         let out_dir = PathBuf::from(env("OUT_DIR")?);
         let root = workspace_root(&manifest_dir)?;
 
+        // buf pisze obok, a deskryptory podmienia się tylko przy innej treści: buffa-build każe
+        // Cargo budować od nowa po zmianie pliku deskryptorów (rerun-if-changed), więc plik
+        // przepisany bez zmian budowałby crate przy każdym buildzie.
         let descriptors = out_dir.join("descriptors.binpb");
-        let descriptors_arg = descriptors.display().to_string();
+        let fresh = out_dir.join("descriptors.binpb.new");
+        let fresh_arg = fresh.display().to_string();
         buf(
             &root,
-            &["build", "--as-file-descriptor-set", "-o", &descriptors_arg],
+            &["build", "--as-file-descriptor-set", "-o", &fresh_arg],
         )?;
+        replace_if_changed(&fresh, &descriptors)?;
 
         // Zmiana grafu, wersji narzędzi albo czegokolwiek w katalogu modułu (także nowy plik
         // proto) buduje kod od nowa: Cargo sprawdza katalog razem z zawartością.
@@ -75,10 +95,52 @@ impl Graph {
         connectrpc_build::Config::new()
             .descriptor_set(&self.descriptors)
             .files(files)
+            .generate_json(JSON)
             .include_file(INCLUDE_FILE)
             .emit_rerun_directives(false)
             .compile()
             .map_err(|error| BuildError(format!("code generation failed: {error:#}")))
+    }
+
+    /// Generuje same typy `buffa` dla `files` z grafu: wiadomości z tymi samymi ustawieniami
+    /// ([`VIEWS`], [`JSON`]), z którymi [`Graph::generate`] generuje je obok usług, do tego
+    /// samego pliku dołączanego.
+    pub fn generate_messages(&self, files: &[&str]) -> Result<(), BuildError> {
+        buffa_build::Config::new()
+            .descriptor_set(&self.descriptors)
+            .files(files)
+            .generate_views(VIEWS)
+            .generate_json(JSON)
+            .include_file(INCLUDE_FILE)
+            .compile()
+            .map_err(|error| BuildError(format!("code generation failed: {error}")))
+    }
+}
+
+/// Widoki wiadomości: connectrpc wymusza je przy usługach, więc [`Graph::generate_messages`]
+/// włącza je też, żeby typy wiadomości w obu trybach były te same.
+const VIEWS: bool = true;
+/// JSON wiadomości: connectrpc włącza go domyślnie (kodek JSON Connect), więc oba tryby
+/// ustawiają go jawnie tą stałą. Każde inne ustawienie typów wiadomości idzie tak samo do obu
+/// trybów.
+const JSON: bool = true;
+
+/// Podmienia `target` plikiem `fresh`, gdy ich treść się różni, a inaczej usuwa `fresh`; czas
+/// zmiany `target` bez zmiany treści zostaje.
+fn replace_if_changed(fresh: &Path, target: &Path) -> Result<(), BuildError> {
+    let io = |what: &str, path: &Path, error: std::io::Error| {
+        BuildError(format!("cannot {what} {}: {error}", path.display()))
+    };
+    let new = std::fs::read(fresh).map_err(|error| io("read", fresh, error))?;
+    let same = match std::fs::read(target) {
+        Ok(old) => old == new,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io("read", target, error)),
+    };
+    if same {
+        std::fs::remove_file(fresh).map_err(|error| io("remove", fresh, error))
+    } else {
+        std::fs::rename(fresh, target).map_err(|error| io("replace", target, error))
     }
 }
 
@@ -132,4 +194,36 @@ fn workspace_root(start: &Path) -> Result<PathBuf, BuildError> {
 
 fn env(name: &str) -> Result<String, BuildError> {
     std::env::var(name).map_err(|_| BuildError(format!("{name} is not set; run from build.rs")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_if_changed;
+
+    #[test]
+    fn the_descriptors_change_only_with_their_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("descriptors.binpb");
+        let fresh = directory.path().join("descriptors.binpb.new");
+
+        std::fs::write(&fresh, b"one").unwrap();
+        replace_if_changed(&fresh, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+        assert!(!fresh.exists());
+
+        let written = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&fresh, b"one").unwrap();
+        replace_if_changed(&fresh, &target).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            written
+        );
+        assert!(!fresh.exists());
+
+        std::fs::write(&fresh, b"two").unwrap();
+        replace_if_changed(&fresh, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert!(!fresh.exists());
+    }
 }
