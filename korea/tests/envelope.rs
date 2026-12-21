@@ -230,3 +230,15 @@ fn unknown_names_the_variables_of_the_prefix_that_are_no_field() {
         ProbeEnvelope::unknown(&Variables::from_pairs([("PROBE_SERVICE_NAME", "echo")])).is_empty()
     );
 }
+
+/// Pary podają każdą zmienną rosnąco po nazwie, z wartością bez przycinania (skrót konfiguracji
+/// liczy się z tego, co przyszło).
+#[test]
+fn pairs_give_every_variable_by_name_with_its_value_as_given() {
+    let variables = Variables::from_pairs([("B", " two "), ("A", "one"), ("C", "")]);
+    let pairs: Vec<(&str, &str)> = variables
+        .pairs()
+        .map(|(name, value)| (name, value.to_str().unwrap()))
+        .collect();
+    assert_eq!(pairs, [("A", "one"), ("B", " two "), ("C", "")]);
+}

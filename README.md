@@ -3,7 +3,7 @@
 Biblioteki usług Rust w workspace mirrorboards.
 
 - `korea`: koperta konfiguracji (`Envelope`: pola ze zmiennych środowiska `RODZAJ_POLE`;
-  `Envelope::unknown` podaje zmienne z przedrostkiem koperty, które nie są jej polami), start serwera (`korea::server`), dzwoniący z nagłówków `Aura-Caller-*` (`korea::caller`)
+  `Envelope::unknown` podaje zmienne z przedrostkiem koperty, które nie są jej polami, a `Variables::pairs` wszystkie zmienne z wartościami bez przycinania), start serwera (`korea::server`), dzwoniący z nagłówków `Aura-Caller-*` (`korea::caller`)
   i transport Fetch dla klientów `wasm32` (`korea::fetch`).
 - `korea-macros`: `#[derive(Envelope)]`.
 - `korea-build`: `build.rs` dla crate'ów z kodem z proto. Buduje graf z `buf.yaml` w korzeniu

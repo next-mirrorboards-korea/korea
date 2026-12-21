@@ -272,6 +272,14 @@ impl Variables {
         self.values.keys().map(String::as_str)
     }
 
+    /// Zmienne rosnąco po nazwie, z wartościami takimi, jak przyszły (bez przycinania), np. do
+    /// skrótu jawnej konfiguracji, który ktoś liczy z tych samych zmiennych poza procesem.
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &std::ffi::OsStr)> {
+        self.values
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_os_str()))
+    }
+
     /// Wartość pola `field` koperty rodzaju `kind`. Tekst bez spacji na brzegach; pusta
     /// zmienna liczy się jak brak zmiennej.
     pub fn value<T: Value>(&self, kind: &str, field: &Field) -> Result<T, EnvelopeError> {
