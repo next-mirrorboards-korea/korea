@@ -209,3 +209,24 @@ fn debug_shows_names_and_never_values() {
     assert!(shown.contains("PROBE_SERVICE_NAME"));
     assert!(!shown.contains("do-not-print"));
 }
+
+/// Zmienne z przedrostkiem koperty, które nie są jej polami: literówka, pole, którego nie ma,
+/// i nic spoza przedrostka.
+#[test]
+fn unknown_names_the_variables_of_the_prefix_that_are_no_field() {
+    let variables = Variables::from_pairs([
+        ("PROBE_SERVICE_NAME", "echo"),
+        ("PROBE_SERVICE_DRY_RUN", "true"),
+        ("PROBE_SERVICE_DRYRUN", "true"),
+        ("PROBE_SERVICE_STATE_KEY", "00"),
+        ("PROBE_SERVICES_NAME", "other"),
+        ("PATH", "/bin"),
+    ]);
+    assert_eq!(
+        ProbeEnvelope::unknown(&variables),
+        ["PROBE_SERVICE_DRYRUN", "PROBE_SERVICE_STATE_KEY"]
+    );
+    assert!(
+        ProbeEnvelope::unknown(&Variables::from_pairs([("PROBE_SERVICE_NAME", "echo")])).is_empty()
+    );
+}

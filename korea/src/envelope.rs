@@ -30,6 +30,23 @@ pub trait Envelope: Sized {
     fn from_env() -> Result<Self, EnvelopeError> {
         Self::read(&Variables::from_env())
     }
+
+    /// Zmienne z przedrostkiem tej koperty, które nie są żadnym jej polem, rosnąco po nazwie.
+    /// Proces, którego konfigurację wiąże skrót podanych zmiennych, odrzuca każdą taką: nie
+    /// zmieniłaby jego zachowania, a zmieniłaby skrót, albo to literówka w nazwie pola.
+    fn unknown(variables: &Variables) -> Vec<String> {
+        let prefix = format!("{}_", Self::KIND.to_uppercase());
+        variables
+            .names()
+            .filter(|name| name.starts_with(&prefix))
+            .filter(|name| {
+                !Self::FIELDS
+                    .iter()
+                    .any(|field| field.variable(Self::KIND) == *name)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 /// Pole koperty.
@@ -248,6 +265,11 @@ impl Variables {
                 .map(|(name, value)| (name.to_owned(), OsString::from(value)))
                 .collect(),
         }
+    }
+
+    /// Nazwy zmiennych rosnąco.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.values.keys().map(String::as_str)
     }
 
     /// Wartość pola `field` koperty rodzaju `kind`. Tekst bez spacji na brzegach; pusta
