@@ -41,6 +41,7 @@ bytes = { workspace = true }
 connectrpc-health = { workspace = true, features = ["client"] }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]

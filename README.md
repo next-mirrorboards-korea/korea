@@ -40,15 +40,26 @@ kogoś, kto ominie strażnika, nie przejdą. `korea::caller::Caller` pisze je (`
 (`from_headers`, token w stałym czasie) ściśle: brak nagłówka, nagłówek dwa razy albo zła
 postać to błąd, który nazywa nagłówek, nigdy jego wartość.
 
-Token leży w kopercie `korea_caller`, którą czytają i strażnik, i usługa:
+Token leży w pliku z koperty `korea_caller`, którą czytają i strażnik, i usługa:
 
 | Zmienna | Znaczenie |
 | --- | --- |
-| `KOREA_CALLER_GUARD_TOKEN` | token strażnika: 64 małe litery szesnastkowe (32 losowe bajty), ten sam w strażniku i usłudze; bez wartości domyślnej |
+| `KOREA_CALLER_GUARD_TOKEN_FILE` | plik tokenu strażnika; bez wartości domyślnej |
 
-Na localnecie losuje go `axmx` przy każdym `up`. `Debug` tokenu go nie pokazuje.
+Strażnik losuje token (32 bajty, w pliku 64 małe litery szesnastkowe bez końca linii) przy każdym
+starcie i zapisuje go atomowo, tylko do odczytu (`GuardToken::write`). Usługa czyta plik przez
+`GuardTokenFile`: przy pierwszym wywołaniu, a potem tylko wtedy, gdy podany token się nie
+zgadza, a plik się zmienił. Tak przyjmuje token strażnika po jego restarcie bez własnego restartu.
+Zanim strażnik zapisze plik, wywołanie dostaje nazwaną odmowę (`NoGuardToken`). Token nigdy nie
+leży w zmiennej środowiska, bo tę dziedziczy każdy proces potomny i widać ją w `/proc`. `Debug`
+tokenu go nie pokazuje.
 
 ## Koperta serwera
+
+`Server::bind` wiąże adres z koperty. `Server::on` bierze gniazdo, które związał ktoś inny, np.
+nadzorca procesu, który trzyma port przez restart dziecka. Gniazdo musi słuchać na adresie
+koperty. Ani jedno, ani drugie nie ustawia dziennika ani sygnałów: to robią tylko `run`
+i `run_http`.
 
 | Zmienna | Domyślnie | Znaczenie |
 | --- | --- | --- |

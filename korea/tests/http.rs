@@ -110,3 +110,56 @@ async fn a_http_service_gets_every_request_but_the_health_probe() {
         .unwrap()
         .expect("the server stops without an error");
 }
+
+/// Serwer na gnieździe, które związał ktoś inny (nadzorca w komórce): obsługuje na nim, a koperta
+/// musi mówić o tym samym adresie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_serves_on_a_listener_bound_by_another() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = ServerEnvelope::read(&Variables::from_pairs([(
+        "KOREA_SERVER_LISTEN",
+        other.local_addr().unwrap().to_string().as_str(),
+    )]))
+    .unwrap();
+    let refused = Server::on(listener.try_clone().unwrap(), &elsewhere).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("not on the address of the envelope"),
+        "{refused}"
+    );
+
+    let envelope = ServerEnvelope::read(&Variables::from_pairs([
+        ("KOREA_SERVER_LISTEN", address.to_string().as_str()),
+        ("KOREA_SERVER_SHUTDOWN_NOTICE", "100ms"),
+    ]))
+    .unwrap();
+    let server = Server::on(listener, &envelope).unwrap();
+    assert_eq!(server.local_addr(), address);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(
+        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
+            let _ = stopped.await;
+        }),
+    );
+
+    let request = http::Request::post(format!("http://{address}/xboards.echo.v1.Echo/Say"))
+        .body(full_body(Bytes::from_static(b"body")))
+        .unwrap();
+    let response = tokio::time::timeout(PATIENCE, HttpClient::plaintext().send(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "POST /xboards.echo.v1.Echo/Say".as_bytes());
+
+    drop(stop);
+    tokio::time::timeout(PATIENCE, served)
+        .await
+        .expect("the server stops in time")
+        .unwrap()
+        .expect("the server stops without an error");
+}

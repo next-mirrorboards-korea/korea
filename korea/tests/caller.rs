@@ -1,19 +1,39 @@
 //! Dzwoniący z nagłówków `Aura-Caller-*`, które pisze strażnik (FW-184).
 
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::LazyLock;
+
 use http::{HeaderMap, HeaderValue};
-use korea::caller::{self, Caller, CallerEnvelope, CallerError, Delegation, GuardToken};
+use korea::caller::{
+    self, Caller, CallerEnvelope, CallerError, Delegation, GuardToken, GuardTokenFile,
+};
 use korea::envelope::{Envelope, Variables};
 
-/// Token tylko do testów.
+/// Bajty tokenu tylko do testów i ich zapis.
+const BYTES: [u8; 32] = [
+    0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0,
+    0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0,
+];
 const TOKEN: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
-fn token() -> GuardToken {
-    CallerEnvelope::read(&Variables::from_pairs([(
-        "KOREA_CALLER_GUARD_TOKEN",
-        TOKEN,
-    )]))
-    .unwrap()
-    .guard_token
+/// Katalog z plikiem tokenu, który zapisał strażnik.
+static WRITTEN: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
+    let dir = tempfile::tempdir().unwrap();
+    GuardToken::from_bytes(&BYTES)
+        .write(&dir.path().join("guard-token"))
+        .unwrap();
+    dir
+});
+
+fn token() -> GuardTokenFile {
+    GuardTokenFile::new(WRITTEN.path().join("guard-token"))
+}
+
+fn guard() -> GuardToken {
+    GuardToken::from_bytes(&BYTES)
 }
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -53,7 +73,7 @@ fn the_guard_writes_what_a_service_reads() {
     assert_eq!(caller.namespace(), "mania");
 
     let mut map = headers(&[("content-type", "application/proto")]);
-    caller.write(&mut map, &token());
+    caller.write(&mut map, &guard());
     assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
     assert_eq!(map.len(), 5);
 }
@@ -64,7 +84,7 @@ fn writing_replaces_headers_of_the_same_names() {
     map.append("aura-caller-identity", HeaderValue::from_static("more"));
 
     let caller = Caller::new("mania", Delegation::Client).unwrap();
-    caller.write(&mut map, &token());
+    caller.write(&mut map, &guard());
     assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
 }
 
@@ -223,36 +243,97 @@ fn only_the_guard_token_lets_caller_headers_through() {
     );
 }
 
+/// Plik tokenu ma dokładnie 64 małe litery szesnastkowe; inny plik to nazwana odmowa, której
+/// tekst nie pokazuje ani tokenu, ani zawartości pliku.
 #[test]
-fn a_guard_token_is_64_lowercase_hex_characters_and_never_shown() {
-    let read = |value: &str| {
-        CallerEnvelope::read(&Variables::from_pairs([(
-            "KOREA_CALLER_GUARD_TOKEN",
-            value,
-        )]))
-    };
+fn a_guard_token_file_holds_64_lowercase_hex_characters_and_never_shows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard-token");
+    let map = complete("mania", "mania");
     for bad in [
-        "",
-        &TOKEN[..63],
-        &format!("{TOKEN}0"),
-        &TOKEN.to_uppercase(),
-        &format!("{}g", &TOKEN[..63]),
+        String::new(),
+        TOKEN[..63].to_owned(),
+        format!("{TOKEN}0"),
+        format!("{TOKEN}\n"),
+        TOKEN.to_uppercase(),
+        format!("{}g", &TOKEN[..63]),
     ] {
-        assert!(read(bad).is_err(), "{bad:?}");
+        std::fs::write(&path, &bad).unwrap();
+        let error = Caller::from_headers(&map, &GuardTokenFile::new(&path)).unwrap_err();
+        assert_eq!(error, CallerError::BadGuardToken, "{bad:?}");
+        assert!(!error.to_string().contains(&TOKEN[..8]), "{error}");
     }
+
+    assert_eq!(
+        Caller::from_headers(&map, &GuardTokenFile::new(dir.path().join("none"))),
+        Err(CallerError::NoGuardToken)
+    );
+    assert_eq!(
+        CallerEnvelope::read(&Variables::from_pairs([(
+            "KOREA_CALLER_GUARD_TOKEN_FILE",
+            "/run/guard/token",
+        )])),
+        Ok(CallerEnvelope {
+            guard_token_file: "/run/guard/token".into()
+        })
+    );
     assert!(CallerEnvelope::read(&Variables::from_pairs(std::iter::empty())).is_err());
 
-    let shown = format!("{:?}", token());
-    assert!(
-        !shown.contains(TOKEN) && !shown.contains(&TOKEN[..8]),
-        "{shown}"
-    );
+    for shown in [format!("{:?}", guard()), format!("{:?}", token())] {
+        assert!(!shown.contains(&TOKEN[..8]), "{shown}");
+    }
 }
 
 #[test]
 fn the_guard_token_is_a_caller_header_the_guard_writes() {
     let caller = Caller::new("mania", Delegation::Client).unwrap();
     let mut map = HeaderMap::new();
-    caller.write(&mut map, &token());
+    caller.write(&mut map, &guard());
     assert_eq!(map.get(caller::TOKEN_HEADER).unwrap(), TOKEN);
+}
+
+/// Strażnik zapisuje token atomowo, tylko do odczytu; po jego restarcie usługa przyjmuje nowy
+/// token bez restartu, a stary już nie.
+#[test]
+fn a_service_takes_the_token_of_a_restarted_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard-token");
+    let file = GuardTokenFile::new(&path);
+    let with = |token: &GuardToken| {
+        let mut map = HeaderMap::new();
+        Caller::new("mania", Delegation::Client)
+            .unwrap()
+            .write(&mut map, token);
+        map
+    };
+    let first = GuardToken::from_bytes(&[1; 32]);
+    let second = GuardToken::from_bytes(&[2; 32]);
+
+    // Usługa przed strażnikiem: tokenu jeszcze nie ma.
+    assert_eq!(
+        Caller::from_headers(&with(&first), &file),
+        Err(CallerError::NoGuardToken)
+    );
+
+    first.write(&path).unwrap();
+    assert!(Caller::from_headers(&with(&first), &file).is_ok());
+    assert_eq!(mode(&path), 0o444);
+
+    second.write(&path).unwrap();
+    assert!(Caller::from_headers(&with(&second), &file).is_ok());
+    assert_eq!(
+        Caller::from_headers(&with(&first), &file),
+        Err(CallerError::Invalid {
+            header: caller::TOKEN_HEADER
+        })
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["guard-token"], "no file of a half write is left");
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }

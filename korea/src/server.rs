@@ -113,16 +113,50 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// Wiąże serwer z adresem z koperty.
     pub async fn bind(envelope: &ServerEnvelope) -> Result<Self, ServerError> {
+        let listener =
+            TcpListener::bind(envelope.listen)
+                .await
+                .map_err(|source| ServerError::Bind {
+                    address: envelope.listen,
+                    reason: source.to_string(),
+                })?;
+        Self::with(listener, envelope)
+    }
+
+    /// Serwer na gnieździe `listener`, które związał już ktoś inny (np. nadzorca procesu, który
+    /// trzyma port przez restart dziecka), z resztą ustawień z koperty. Gniazdo musi słuchać
+    /// na adresie koperty, żeby koperta mówiła prawdę o serwerze; port 0 w kopercie przyjmuje
+    /// każdy port tego adresu. Wołane w runtime tokio.
+    pub fn on(
+        listener: std::net::TcpListener,
+        envelope: &ServerEnvelope,
+    ) -> Result<Self, ServerError> {
         let bind_error = |reason: String| ServerError::Bind {
             address: envelope.listen,
             reason,
         };
-        let listener = TcpListener::bind(envelope.listen)
-            .await
-            .map_err(|source| bind_error(source.to_string()))?;
-        let local_addr = listener
+        let address = listener
             .local_addr()
             .map_err(|source| bind_error(source.to_string()))?;
+        let wanted = envelope.listen;
+        if address.ip() != wanted.ip() || (wanted.port() != 0 && address.port() != wanted.port()) {
+            return Err(bind_error(format!(
+                "the given listener is on {address}, not on the address of the envelope"
+            )));
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| bind_error(source.to_string()))?;
+        let listener =
+            TcpListener::from_std(listener).map_err(|source| bind_error(source.to_string()))?;
+        Self::with(listener, envelope)
+    }
+
+    fn with(listener: TcpListener, envelope: &ServerEnvelope) -> Result<Self, ServerError> {
+        let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
+            address: envelope.listen,
+            reason: source.to_string(),
+        })?;
         Ok(Self {
             listener,
             local_addr,
