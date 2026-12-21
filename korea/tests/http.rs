@@ -235,10 +235,12 @@ async fn the_probe_of_a_server_follows_its_readiness_until_it_stops() {
 
     drop(stop);
     until("", not_serving).await;
-    ready.send_replace(false);
+    // Od zamykania serwer już nie słucha gotowości: zwolnił jej odbiornik, więc żadna zmiana nie
+    // wróci do sondy (L2 przeglądu kodu S4).
+    tokio::time::timeout(PATIENCE, ready.closed())
+        .await
+        .expect("the server lets go of the readiness when it stops");
     ready.send_replace(true);
-    // Po zamykaniu gotowość już nie wraca do sondy: sprawdzamy, że sonda dalej mówi NOT_SERVING
-    // po tym, jak serwer obejrzał zmianę (zadanie gotowości zakończone razem z ogłoszeniem).
     for service in ["", "aura.test.v1.Test"] {
         assert_eq!(check(service).await, not_serving, "{service:?}");
     }
