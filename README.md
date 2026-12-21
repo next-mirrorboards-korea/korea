@@ -18,6 +18,8 @@ serwisem HTTP (`tower_service::Service`), który sam czyta żądania, np. straż
 żądanie poza sondą zdrowia. Oba mają tę samą kopertę, dziennik, sygnały, sondę
 `grpc.health.v1.Health` i zamykanie w krokach. Korea składa obsługę w jeden router (axum tylko
 jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc::axum::serve`).
+Sonda `run_http` idzie za gotowością serwisu (`watch::Receiver<bool>`, `Server::ready_when`):
+`SERVING` tylko w gotowości, od zamykania zawsze `NOT_SERVING`.
 
 Unarna odpowiedź Connect ma dokładny `Content-Length`, inaczej strażnik odmawia (FW-294): bez
 długości strażnik nie zna rozmiaru wiadomości, zanim ją przekaże. connectrpc trzyma ciało takiej

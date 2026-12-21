@@ -5,6 +5,8 @@
 //! ([`Server::serve`], [`run`]) albo jeden serwis HTTP, który sam czyta żądania, np. strażnik
 //! ([`Server::serve_http`], [`run_http`]). Każdy serwer ma sondę zdrowia
 //! `grpc.health.v1.Health` (FW-72), a strumienie bez końca trzyma przy życiu keepalive HTTP/2.
+//! Sonda mówi `SERVING`, dopóki serwer się nie zamyka; serwer z gotowością ([`Server::ready_when`],
+//! np. strażnik, który obsługuje dopiero po sekretach) mówi `SERVING` tylko wtedy, gdy jest gotowy.
 //! Oba rodzaje obsługi korea składa w jeden router i podaje pętli połączeń connectrpc
 //! (`connectrpc::axum::serve`): ten sam sterownik połączeń, keepalive i łagodne zamknięcie.
 //!
@@ -39,6 +41,7 @@ use connectrpc_health::{Checker, HealthExt, HealthService, StaticChecker, Status
 use futures::StreamExt;
 use http::{HeaderValue, StatusCode, header};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
@@ -97,6 +100,7 @@ pub struct Server {
     notice: Duration,
     grace: Duration,
     stopping: Stopping,
+    ready: Option<watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -165,7 +169,17 @@ impl Server {
             notice: envelope.shutdown_notice.get(),
             grace: envelope.shutdown_grace,
             stopping: Stopping::default(),
+            ready: None,
         })
+    }
+
+    /// Serwer, którego sonda zdrowia mówi `SERVING` tylko wtedy, gdy `ready` ma `true`, a poza
+    /// tym `NOT_SERVING` (dla całego procesu i każdej usługi). Od zamykania sonda mówi
+    /// `NOT_SERVING` bez względu na `ready`; gotowość, której nadawca zniknął, zostaje przy
+    /// ostatniej wartości.
+    pub fn ready_when(mut self, ready: watch::Receiver<bool>) -> Self {
+        self.ready = Some(ready);
+        self
     }
 
     /// Adres, na którym serwer naprawdę słucha (przy porcie 0 przydzielony przez system).
@@ -252,6 +266,17 @@ impl Server {
         statuses: Arc<StaticChecker>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
+        // Gotowość przed pierwszym połączeniem: sonda nie mówi `SERVING`, zanim serwer jest gotowy.
+        let following = self.ready.map(|mut ready| {
+            ready_status(&statuses, *ready.borrow_and_update());
+            let statuses = Arc::clone(&statuses);
+            async move {
+                while ready.changed().await.is_ok() {
+                    ready_status(&statuses, *ready.borrow_and_update());
+                }
+                std::future::pending::<Infallible>().await
+            }
+        });
         let token = self.stopping.token.clone();
         let serving = connectrpc::axum::serve(self.listener, app)
             .with_connection_config(
@@ -265,7 +290,14 @@ impl Server {
 
         let notice = self.notice;
         let announced = async move {
-            shutdown.await;
+            // Gotowość zmienia sondę tylko do zamykania.
+            match following {
+                Some(following) => tokio::select! {
+                    () = shutdown => {}
+                    never = following => match never {},
+                },
+                None => shutdown.await,
+            }
             tracing::info!("not serving; stopping after the notice");
             statuses.shutdown();
             tokio::time::sleep(notice).await;
@@ -281,6 +313,20 @@ impl Server {
             Ok(served) => served.map_err(serve_error),
             Err(_) => Err(ServerError::DrainTimeout { grace: self.grace }),
         }
+    }
+}
+
+/// Stan sondy dla całego procesu i każdej usługi z gotowości `ready`.
+fn ready_status(statuses: &StaticChecker, ready: bool) {
+    let status = if ready {
+        Status::Serving
+    } else {
+        Status::NotServing
+    };
+    for service in statuses.services() {
+        statuses
+            .set_status(&service, status)
+            .expect("the service is registered");
     }
 }
 
@@ -359,10 +405,12 @@ pub async fn run(
 }
 
 /// Proces serwera z jednym serwisem HTTP ([`Server::serve_http`]), np. strażnika: ta sama
-/// koperta, dziennik, sygnały i sonda co [`run`]. `service` dostaje sygnał zamykania; `names`
-/// to nazwy dla sondy.
+/// koperta, dziennik, sygnały i sonda co [`run`], a sonda mówi `SERVING` tylko przy gotowości
+/// `ready` ([`Server::ready_when`]). `service` dostaje sygnał zamykania; `names` to nazwy dla
+/// sondy.
 pub async fn run_http<S>(
     service: impl FnOnce(Stopping) -> S,
+    ready: watch::Receiver<bool>,
     names: &[&str],
 ) -> Result<(), ServerError>
 where
@@ -372,7 +420,10 @@ where
 {
     run_with(names, |server, shutdown| async move {
         let service = service(server.stopping());
-        server.serve_http(service, names, shutdown).await
+        server
+            .ready_when(ready)
+            .serve_http(service, names, shutdown)
+            .await
     })
     .await
 }

@@ -163,3 +163,88 @@ async fn a_server_serves_on_a_listener_bound_by_another() {
         .unwrap()
         .expect("the server stops without an error");
 }
+
+/// Sonda serwera z gotowością (strażnik): `NOT_SERVING` przed gotowością i po jej utracie,
+/// `SERVING` w gotowości, a od zamykania `NOT_SERVING` bez względu na gotowość (N5 przeglądu S3).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_probe_of_a_server_follows_its_readiness_until_it_stops() {
+    let envelope = ServerEnvelope::read(&Variables::from_pairs([
+        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+        // Sprawdzenia po początku zamykania mieszczą się w czasie ogłoszenia, zanim serwer
+        // przestanie przyjmować połączenia.
+        ("KOREA_SERVER_SHUTDOWN_NOTICE", "5s"),
+    ]))
+    .unwrap();
+    let (ready, readiness) = tokio::sync::watch::channel(false);
+    let server = Server::bind(&envelope).await.unwrap().ready_when(readiness);
+    let uri: http::Uri = format!("http://{}", server.local_addr()).parse().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(
+        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
+            let _ = stopped.await;
+        }),
+    );
+    let client = connectrpc_health::HealthClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(uri).with_protocol(Protocol::Connect),
+    );
+    let check = |service: &'static str| {
+        let client = &client;
+        async move {
+            tokio::time::timeout(
+                PATIENCE,
+                client.check(HealthCheckRequest {
+                    service: service.to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_owned()
+            .status
+            .to_i32()
+        }
+    };
+    let (serving, not_serving) = (
+        ServingStatus::SERVING as i32,
+        ServingStatus::NOT_SERVING as i32,
+    );
+    // Zmiana gotowości dociera do sondy przez zadanie w tle: czekamy na nią, nie na czas.
+    let until = |service: &'static str, want: i32| {
+        let check = &check;
+        async move {
+            tokio::time::timeout(PATIENCE, async {
+                while check(service).await != want {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the probe follows the readiness in time");
+        }
+    };
+    for service in ["", "aura.test.v1.Test"] {
+        assert_eq!(check(service).await, not_serving, "{service:?}");
+    }
+    ready.send_replace(true);
+    until("", serving).await;
+    until("aura.test.v1.Test", serving).await;
+    ready.send_replace(false);
+    until("", not_serving).await;
+    ready.send_replace(true);
+    until("", serving).await;
+
+    drop(stop);
+    until("", not_serving).await;
+    ready.send_replace(false);
+    ready.send_replace(true);
+    // Po zamykaniu gotowość już nie wraca do sondy: sprawdzamy, że sonda dalej mówi NOT_SERVING
+    // po tym, jak serwer obejrzał zmianę (zadanie gotowości zakończone razem z ogłoszeniem).
+    for service in ["", "aura.test.v1.Test"] {
+        assert_eq!(check(service).await, not_serving, "{service:?}");
+    }
+    tokio::time::timeout(PATIENCE, served)
+        .await
+        .expect("the server stops in time")
+        .unwrap()
+        .expect("the server stops without an error");
+}
