@@ -284,6 +284,51 @@ fn a_guard_token_file_holds_64_lowercase_hex_characters_and_never_shows_them() {
     }
 }
 
+/// Usługa nie idzie za dowiązaniem i czyta najwyżej token i jeden bajt: dowiązanie na
+/// `/dev/zero` czy na prawdziwy token, sam `/dev/zero`, FIFO albo wielki plik to brak tokenu, nie
+/// nieskończony odczyt ani zawieszenie (L2 przeglądu S3).
+#[test]
+fn a_guard_token_file_is_a_regular_file_read_without_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = complete("mania", "mania");
+    let real = dir.path().join("real");
+    std::fs::write(&real, TOKEN).unwrap();
+    assert!(Caller::from_headers(&map, &GuardTokenFile::new(&real)).is_ok());
+
+    for (name, target) in [("zero", std::path::Path::new("/dev/zero")), ("link", &real)] {
+        let link = dir.path().join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert_eq!(
+            Caller::from_headers(&map, &GuardTokenFile::new(&link)),
+            Err(CallerError::NoGuardToken),
+            "{name}"
+        );
+    }
+
+    assert_eq!(
+        Caller::from_headers(&map, &GuardTokenFile::new("/dev/zero")),
+        Err(CallerError::BadGuardToken)
+    );
+
+    let fifo = dir.path().join("fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert_eq!(
+        Caller::from_headers(&map, &GuardTokenFile::new(&fifo)),
+        Err(CallerError::BadGuardToken)
+    );
+
+    let big = dir.path().join("big");
+    std::fs::write(&big, TOKEN.repeat(1 << 14)).unwrap();
+    assert_eq!(
+        Caller::from_headers(&map, &GuardTokenFile::new(&big)),
+        Err(CallerError::BadGuardToken)
+    );
+}
+
 #[test]
 fn the_guard_token_is_a_caller_header_the_guard_writes() {
     let caller = Caller::new("mania", Delegation::Client).unwrap();

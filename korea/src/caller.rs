@@ -130,7 +130,9 @@ impl GuardToken {
 /// Plik tokenu strażnika po stronie usługi. Token czyta przy pierwszym wywołaniu, a ponownie,
 /// gdy podany token się nie zgadza i plik się od tego czasu zmienił (inny i-węzeł, rozmiar albo
 /// czas zmiany): strażnik po restarcie zapisuje nowy. Pliku może jeszcze nie być, gdy usługa
-/// startuje przed strażnikiem.
+/// startuje przed strażnikiem. Czyta bez dowiązań symbolicznych, bez czekania, z jednego
+/// deskryptora i najwyżej token i jeden bajt: `/dev/zero` albo FIFO w miejscu pliku to brak
+/// tokenu, a nie nieskończony odczyt.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct GuardTokenFile {
@@ -142,7 +144,7 @@ pub struct GuardTokenFile {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct Read {
-    identity: (u64, u64, u64, i64, i64),
+    identity: Identity,
     token: Result<GuardToken, CallerError>,
 }
 
@@ -175,18 +177,18 @@ impl GuardTokenFile {
             return Ok(());
         }
 
-        let identity = match std::fs::metadata(&self.path) {
-            Ok(metadata) => identity(&metadata),
+        let (file, identity) = match open(&self.path) {
+            Ok(opened) => opened,
             Err(_) => {
                 *read = None;
                 return Err(CallerError::NoGuardToken);
             }
         };
         if read.as_ref().is_none_or(|read| read.identity != identity) {
-            let token = std::fs::read(&self.path)
-                .map_err(|_| CallerError::NoGuardToken)
-                .and_then(|text| GuardToken::parse(&text).ok_or(CallerError::BadGuardToken));
-            *read = Some(Read { identity, token });
+            *read = Some(Read {
+                identity,
+                token: read_token(file),
+            });
         }
         match read.as_ref().map(|read| &read.token) {
             Some(Ok(token)) if token.matches(given) => Ok(()),
@@ -199,17 +201,47 @@ impl GuardTokenFile {
     }
 }
 
-/// Tożsamość pliku: urządzenie, i-węzeł, rozmiar i czas zmiany.
+/// Tożsamość pliku: urządzenie, i-węzeł, rozmiar i czas zmiany. Strażnik zapisuje token przez
+/// `rename`, więc nowy token to nowy i-węzeł.
 #[cfg(not(target_arch = "wasm32"))]
-fn identity(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (
-        metadata.dev(),
-        metadata.ino(),
-        metadata.size(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    size: i64,
+    modified: (i64, i64),
+}
+
+/// Plik `path` otwarty do odczytu bez podążania za dowiązaniem i bez czekania na FIFO, z jego
+/// tożsamością z tego samego deskryptora.
+#[cfg(not(target_arch = "wasm32"))]
+fn open(path: &std::path::Path) -> std::io::Result<(std::fs::File, Identity)> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&fd)?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let identity = Identity {
+        device: stat.st_dev as u64,
+        inode: stat.st_ino as u64,
+        size: stat.st_size as i64,
+        modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+    };
+    Ok((std::fs::File::from(fd), identity))
+}
+
+/// Token z otwartego pliku `file`: odczyt nie bierze więcej niż token i jeden bajt.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_token(file: std::fs::File) -> Result<GuardToken, CallerError> {
+    use std::io::Read as _;
+    let mut text = Vec::with_capacity(TOKEN_LENGTH + 1);
+    file.take(TOKEN_LENGTH as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| CallerError::NoGuardToken)?;
+    GuardToken::parse(&text).ok_or(CallerError::BadGuardToken)
 }
 
 /// Rodzaj delegacji, którą podpisał dzwoniący.

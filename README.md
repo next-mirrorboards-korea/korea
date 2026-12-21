@@ -50,6 +50,7 @@ Strażnik losuje token (32 bajty, w pliku 64 małe litery szesnastkowe bez końc
 starcie i zapisuje go atomowo, tylko do odczytu (`GuardToken::write`). Usługa czyta plik przez
 `GuardTokenFile`: przy pierwszym wywołaniu, a potem tylko wtedy, gdy podany token się nie
 zgadza, a plik się zmienił. Tak przyjmuje token strażnika po jego restarcie bez własnego restartu.
+Czyta tylko zwykły plik o długości tokenu, bez dowiązań symbolicznych, z jednego deskryptora.
 Zanim strażnik zapisze plik, wywołanie dostaje nazwaną odmowę (`NoGuardToken`). Token nigdy nie
 leży w zmiennej środowiska, bo tę dziedziczy każdy proces potomny i widać ją w `/proc`. `Debug`
 tokenu go nie pokazuje.

@@ -18,6 +18,7 @@ axum = { workspace = true }
 connectrpc = { workspace = true, features = ["axum", "client", "server"] }
 connectrpc-health = { workspace = true }
 futures = { workspace = true }
+rustix = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-util = { workspace = true }
 tower-service = { workspace = true }
