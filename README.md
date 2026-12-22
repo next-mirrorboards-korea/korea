@@ -6,9 +6,10 @@ Biblioteki usług Rust w workspace mirrorboards.
   `Envelope::unknown` podaje zmienne z przedrostkiem koperty, które nie są jej polami, a `Variables::pairs` wszystkie zmienne z wartościami bez przycinania), start serwera (`korea::server`), dzwoniący z nagłówków `Aura-Caller-*` (`korea::caller`)
   i transport Fetch dla klientów `wasm32` (`korea::fetch`).
 - `korea-macros`: `#[derive(Envelope)]`.
-- `korea-build`: `build.rs` dla crate'ów z kodem z proto. Buduje graf z `buf.yaml` w korzeniu
-  workspace'u przypiętym `buf` (skrypt `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231)
-  i generuje kod `connectrpc` dla wskazanych plików.
+- `korea-build`: `build.rs` dla crate'ów z kodem z proto. Generuje kod `connectrpc` z gotowego
+  zbioru opisów crate'a w `descriptors/` (AF-Q278), bez buf, Go i sieci; zbiór pisze z jednego
+  grafu buf workspace'u generator `toolkit/toolkit-proto/proto-toolchain/tool descriptors`
+  (FW-231), a `korea_build::check` w teście crate'a łapie zbiór zapomniany po zmianie proto.
 
 ## Serwer
 

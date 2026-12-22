@@ -1,8 +1,15 @@
 //! Generowanie kodu usług z proto w `build.rs` (FW-225).
 //!
-//! Deskryptory buduje przypięty `buf` z jednego grafu proto workspace'u (skrypt
-//! `toolkit/toolkit-proto/proto-toolchain/tool`, FW-231, AF-Q150), a `connectrpc-build` robi z nich typy `buffa`, trait serwera i klienta.
-//! Wygenerowany kod włącza się makrem `connectrpc::include_generated!()`.
+//! Crate z kodem z proto trzyma w katalogu `descriptors/` gotowy zbiór opisów swoich plików
+//! proto (AF-Q278): `files` (pliki crate'a ścieżką w grafie, po jednym w linii, `#` to
+//! komentarz), `set.binpb` (`FileDescriptorSet` tych plików z importami i komentarzami) i `sums`
+//! (źródło i SHA-256 każdego pliku zbioru). Zbiór pisze generator
+//! `toolkit/toolkit-proto/proto-toolchain/tool descriptors` z jednego grafu buf workspace'u
+//! (FW-231, AF-Q150), więc crate buduje się samym cargo, bez Go, buf i sieci. Test crate'a
+//! [`check`] łapie zbiór zapomniany po zmianie proto, a heavy wymaga równości co do bajtu.
+//!
+//! `connectrpc-build` robi ze zbioru typy `buffa`, trait serwera i klienta; wygenerowany kod
+//! włącza się makrem `connectrpc::include_generated!()`.
 //!
 //! [`compile_messages`] generuje same typy wiadomości `buffa` (z widokami i JSON, jak przy
 //! usługach), bez traitów usług, klientów i impli `connectrpc`: dla crate'ów, które mają
@@ -13,84 +20,92 @@
 //! ```ignore
 //! // build.rs
 //! fn main() {
-//!     korea_build::compile(&["xboards/echo/v1/echo.proto"]);
+//!     korea_build::compile();
+//! }
+//!
+//! // tests/descriptors.rs
+//! #[test]
+//! fn the_descriptors_are_of_the_proto_sources() {
+//!     korea_build::check(env!("CARGO_MANIFEST_DIR")).unwrap();
 //! }
 //! ```
 //!
-//! Kit wtyczek używa obu kroków osobno: [`Graph::build`] i [`Graph::generate`].
+//! Kit wtyczek używa obu kroków osobno: [`Graph::load`] i [`Graph::generate`].
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use buffa::Message as _;
+use buffa_descriptor::generated::descriptor::FileDescriptorSet;
+use sha2::{Digest as _, Sha256};
 
 /// Plik, który wygenerowany kod dołącza do crate'a; czyta go `include_generated!()`.
 const INCLUDE_FILE: &str = "_connectrpc.rs";
 
-/// Generuje kod dla plików proto podanych ścieżką w grafie (np. `xboards/echo/v1/echo.proto`).
-/// Każdy błąd przerywa budowanie z opisem.
-pub fn compile(files: &[&str]) {
-    let generated = Graph::build().and_then(|graph| graph.generate(files));
+/// Katalog zbioru w crate.
+const DIRECTORY: &str = "descriptors";
+
+/// Generator zbiorów, wywoływany z korzenia workspace'u.
+const GENERATOR: &str = "toolkit/toolkit-proto/proto-toolchain/tool descriptors";
+
+/// Generuje kod dla plików z `descriptors/files` crate'a. Każdy błąd przerywa budowanie
+/// z opisem.
+pub fn compile() {
+    let generated = Graph::load().and_then(|graph| graph.generate(&graph.files()));
     if let Err(error) = generated {
         panic!("korea-build: {error}");
     }
 }
 
-/// Generuje same typy wiadomości dla plików proto podanych ścieżką w grafie, bez usług
+/// Generuje same typy wiadomości dla plików z `descriptors/files` crate'a, bez usług
 /// (zob. [`Graph::generate_messages`]). Każdy błąd przerywa budowanie z opisem.
-pub fn compile_messages(files: &[&str]) {
-    let generated = Graph::build().and_then(|graph| graph.generate_messages(files));
+pub fn compile_messages() {
+    let generated = Graph::load().and_then(|graph| graph.generate_messages(&graph.files()));
     if let Err(error) = generated {
         panic!("korea-build: {error}");
     }
 }
 
-/// Graf proto workspace'u zbudowany do `OUT_DIR` crate'a, który się buduje.
+/// Zbiór opisów proto crate'a, który się buduje.
 #[derive(Debug, Clone)]
 pub struct Graph {
     descriptors: PathBuf,
+    files: Vec<String>,
 }
 
 impl Graph {
-    /// Buduje cały graf naraz (importy rozwiązuje buf) jako `FileDescriptorSet` z importami
-    /// i komentarzami (`SourceCodeInfo`) i każe Cargo budować od nowa, gdy graf się zmieni.
-    pub fn build() -> Result<Self, BuildError> {
+    /// Czyta `descriptors/` crate'a z `CARGO_MANIFEST_DIR` i każe Cargo budować od nowa, gdy
+    /// zbiór albo lista plików się zmieni.
+    pub fn load() -> Result<Self, BuildError> {
         let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR")?);
-        let out_dir = PathBuf::from(env("OUT_DIR")?);
-        let root = workspace_root(&manifest_dir)?;
-
-        // buf pisze obok, a deskryptory podmienia się tylko przy innej treści: buffa-build każe
-        // Cargo budować od nowa po zmianie pliku deskryptorów (rerun-if-changed), więc plik
-        // przepisany bez zmian budowałby crate przy każdym buildzie.
-        let descriptors = out_dir.join("descriptors.binpb");
-        let fresh = out_dir.join("descriptors.binpb.new");
-        let fresh_arg = fresh.display().to_string();
-        buf(
-            &root,
-            &["build", "--as-file-descriptor-set", "-o", &fresh_arg],
-        )?;
-        replace_if_changed(&fresh, &descriptors)?;
-
-        // Zmiana grafu, wersji narzędzi albo czegokolwiek w katalogu modułu (także nowy plik
-        // proto) buduje kod od nowa: Cargo sprawdza katalog razem z zawartością.
+        let graph = Self::of(&manifest_dir)?;
         for path in [
-            "buf.yaml",
-            "go.work",
-            "toolkit/toolkit-proto/proto-toolchain/go.mod",
-            TOOL,
+            &graph.descriptors,
+            &manifest_dir.join(DIRECTORY).join("files"),
         ] {
-            println!("cargo:rerun-if-changed={}", root.join(path).display());
+            println!("cargo:rerun-if-changed={}", path.display());
         }
-        for path in buf(&root, &["config", "ls-modules"])?.lines() {
-            println!("cargo:rerun-if-changed={}", root.join(path).display());
-        }
-        Ok(Self { descriptors })
+        Ok(graph)
     }
 
-    /// Ścieżka zbudowanego `FileDescriptorSet`.
+    fn of(manifest_dir: &Path) -> Result<Self, BuildError> {
+        let directory = manifest_dir.join(DIRECTORY);
+        Ok(Self {
+            descriptors: directory.join("set.binpb"),
+            files: files(&directory.join("files"))?,
+        })
+    }
+
+    /// Ścieżka `FileDescriptorSet` crate'a.
     pub fn descriptors(&self) -> &Path {
         &self.descriptors
     }
 
-    /// Generuje kod `connectrpc` i `buffa` dla `files` z grafu.
+    /// Pliki proto crate'a z `descriptors/files`, w kolejności listy.
+    pub fn files(&self) -> Vec<&str> {
+        self.files.iter().map(String::as_str).collect()
+    }
+
+    /// Generuje kod `connectrpc` i `buffa` dla `files` ze zbioru.
     pub fn generate(&self, files: &[&str]) -> Result<(), BuildError> {
         connectrpc_build::Config::new()
             .descriptor_set(&self.descriptors)
@@ -102,7 +117,7 @@ impl Graph {
             .map_err(|error| BuildError(format!("code generation failed: {error:#}")))
     }
 
-    /// Generuje same typy `buffa` dla `files` z grafu: wiadomości z tymi samymi ustawieniami
+    /// Generuje same typy `buffa` dla `files` ze zbioru: wiadomości z tymi samymi ustawieniami
     /// ([`VIEWS`], [`JSON`]), z którymi [`Graph::generate`] generuje je obok usług, do tego
     /// samego pliku dołączanego.
     pub fn generate_messages(&self, files: &[&str]) -> Result<(), BuildError> {
@@ -125,57 +140,142 @@ const VIEWS: bool = true;
 /// trybów.
 const JSON: bool = true;
 
-/// Podmienia `target` plikiem `fresh`, gdy ich treść się różni, a inaczej usuwa `fresh`; czas
-/// zmiany `target` bez zmiany treści zostaje.
-fn replace_if_changed(fresh: &Path, target: &Path) -> Result<(), BuildError> {
-    let io = |what: &str, path: &Path, error: std::io::Error| {
-        BuildError(format!("cannot {what} {}: {error}", path.display()))
-    };
-    let new = std::fs::read(fresh).map_err(|error| io("read", fresh, error))?;
-    let same = match std::fs::read(target) {
-        Ok(old) => old == new,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(io("read", target, error)),
-    };
-    if same {
-        std::fs::remove_file(fresh).map_err(|error| io("remove", fresh, error))
-    } else {
-        std::fs::rename(fresh, target).map_err(|error| io("replace", target, error))
-    }
+/// Sprawdza w workspace'ie, że zbiór crate'a z `manifest_dir` jest zbiorem jego źródeł proto:
+/// każdy plik z listy jest w zbiorze, `sums` wymienia pliki zbioru w jego kolejności, a pliki
+/// z modułów workspace'u mają te sumy co dziś. Zbiór zapomniany po zmianie proto albo listy
+/// to błąd z poleceniem generatora; pełną równość bajtów sprawdza heavy. Działa tylko
+/// w workspace'ie (`buf.yaml` i `go.work` nad crate'em, AF-Q150).
+pub fn check(manifest_dir: impl AsRef<Path>) -> Result<(), BuildError> {
+    checked(manifest_dir.as_ref()).map(drop)
 }
 
-/// Błąd budowania kodu z proto, z opisem dla człowieka.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildError(pub String);
-
-impl std::fmt::Display for BuildError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+/// [`check`] dla crate'a, którego lista to cały pakiet proto (produkt kitu, FW-77): dodatkowo
+/// każdy plik `.proto` z katalogu pliku z listy w module workspace'u jest na liście. Nowy plik
+/// pakietu dopisany tylko do katalogu to błąd, a nie usługa po cichu pominięta w kodzie i we
+/// wpisie do katalogu.
+pub fn check_package(manifest_dir: impl AsRef<Path>) -> Result<(), BuildError> {
+    let manifest_dir = manifest_dir.as_ref();
+    let graph = Graph::of(manifest_dir)?;
+    for (file, path) in checked(manifest_dir)? {
+        let Some(directory) = path.parent() else {
+            continue;
+        };
+        let prefix = Path::new(&file).parent().unwrap_or(Path::new(""));
+        let entries = std::fs::read_dir(directory)
+            .map_err(|error| BuildError(format!("cannot read {}: {error}", directory.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| BuildError(error.to_string()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| name.ends_with(".proto")) else {
+                continue;
+            };
+            let listed = prefix.join(name);
+            if !graph.files.iter().any(|file| Path::new(file) == listed) {
+                return Err(BuildError(format!(
+                    "{} is in the package but not in {DIRECTORY}/files; list it and run {GENERATOR}",
+                    listed.display()
+                )));
+            }
+        }
     }
+    Ok(())
 }
 
-impl std::error::Error for BuildError {}
+/// [`check`], który oddaje pliki z listy z ich ścieżką w workspace'ie.
+fn checked(manifest_dir: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+    let stale = |what: String| BuildError(format!("{what}; run {GENERATOR}"));
+    let graph = Graph::of(manifest_dir)?;
+    let root = workspace_root(manifest_dir)?;
 
-/// Skrypt, który uruchamia przypięte narzędzia proto poza `go.work` (FW-231).
-const TOOL: &str = "toolkit/toolkit-proto/proto-toolchain/tool";
+    let bytes = read(&graph.descriptors)?;
+    let set = FileDescriptorSet::decode_from_slice(&bytes).map_err(|error| {
+        stale(format!(
+            "{} is no FileDescriptorSet: {error}",
+            graph.descriptors.display()
+        ))
+    })?;
+    let names: Vec<&str> = set
+        .file
+        .iter()
+        .map(|file| file.name.as_deref().unwrap_or_default())
+        .collect();
+    for file in &graph.files {
+        if !names.contains(&file.as_str()) {
+            return Err(stale(format!("the descriptors lack {file}")));
+        }
+    }
 
-/// Przypięty `buf` uruchomiony w korzeniu workspace'u; zwraca standardowe wyjście.
-fn buf(root: &Path, args: &[&str]) -> Result<String, BuildError> {
-    let output = Command::new(root.join(TOOL))
-        .current_dir(root)
-        .arg("buf")
-        .args(args)
-        .output()
-        .map_err(|error| BuildError(format!("cannot run {TOOL} buf: {error}")))?;
-    if !output.status.success() {
-        return Err(BuildError(format!(
-            "{TOOL} buf {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
+    let sums_path = manifest_dir.join(DIRECTORY).join("sums");
+    let sums = String::from_utf8(read(&sums_path)?)
+        .map_err(|_| stale(format!("{} is not UTF-8", sums_path.display())))?;
+    let mut summed = Vec::new();
+    let mut listed = Vec::new();
+    for line in sums.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [sum, source, name] = fields[..] else {
+            return Err(stale(format!("{}: {line:?}", sums_path.display())));
+        };
+        summed.push(name);
+        // Źródło w workspace'ie to katalog modułu; źródła spoza niego (moduł Go z wersją, BSR
+        // z commitem) mają `@` albo `:`, a ich pliki sprawdza heavy.
+        if source.contains(['@', ':']) {
+            continue;
+        }
+        let path = root.join(source).join(name);
+        let source = std::fs::read(&path)
+            .map_err(|error| stale(format!("cannot read {}: {error}", path.display())))?;
+        if hex(&Sha256::digest(source)) != sum {
+            return Err(stale(format!(
+                "{} changed after its descriptors",
+                path.display()
+            )));
+        }
+        if graph.files.iter().any(|file| file == name) {
+            listed.push((name.to_owned(), path));
+        }
+    }
+    if summed != names {
+        return Err(stale(format!(
+            "{} names other files than the descriptors",
+            sums_path.display()
         )));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|error| BuildError(format!("buf wrote no UTF-8: {error}")))
+    Ok(listed)
+}
+
+/// Pliki z listy crate'a: bez pustych linii i komentarzy, każdy raz.
+fn files(path: &Path) -> Result<Vec<String>, BuildError> {
+    let list = String::from_utf8(read(path)?)
+        .map_err(|_| BuildError(format!("{} is not UTF-8", path.display())))?;
+    let mut files: Vec<String> = Vec::new();
+    for line in list.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !line.ends_with(".proto") || files.iter().any(|file| file == line) {
+            return Err(BuildError(format!(
+                "{}: {line:?} is not one more proto file",
+                path.display()
+            )));
+        }
+        files.push(line.to_owned());
+    }
+    if files.is_empty() {
+        return Err(BuildError(format!(
+            "{} names no proto file",
+            path.display()
+        )));
+    }
+    Ok(files)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, BuildError> {
+    std::fs::read(path)
+        .map_err(|error| BuildError(format!("cannot read {}: {error}", path.display())))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Korzeń workspace'u: najbliższy katalog w górę z `buf.yaml` i `go.work`.
@@ -196,34 +296,122 @@ fn env(name: &str) -> Result<String, BuildError> {
     std::env::var(name).map_err(|_| BuildError(format!("{name} is not set; run from build.rs")))
 }
 
+/// Błąd budowania kodu z proto, z opisem dla człowieka.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildError(pub String);
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BuildError {}
+
 #[cfg(test)]
 mod tests {
-    use super::replace_if_changed;
+    use super::{check, check_package, files};
 
     #[test]
-    fn the_descriptors_change_only_with_their_content() {
+    fn the_list_names_each_proto_file_once() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("descriptors.binpb");
-        let fresh = directory.path().join("descriptors.binpb.new");
+        let path = directory.path().join("files");
+        std::fs::write(&path, "# pliki\n\na/v1/a.proto\n  b/v1/b.proto  \n").unwrap();
+        assert_eq!(files(&path).unwrap(), ["a/v1/a.proto", "b/v1/b.proto"]);
 
-        std::fs::write(&fresh, b"one").unwrap();
-        replace_if_changed(&fresh, &target).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"one");
-        assert!(!fresh.exists());
+        for list in [
+            "",
+            "# nic\n",
+            "a/v1/a.proto\na/v1/a.proto\n",
+            "a/v1/a.txt\n",
+        ] {
+            std::fs::write(&path, list).unwrap();
+            assert!(files(&path).is_err(), "{list:?}");
+        }
+    }
 
-        let written = std::fs::metadata(&target).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&fresh, b"one").unwrap();
-        replace_if_changed(&fresh, &target).unwrap();
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().modified().unwrap(),
-            written
+    /// Crate w atrapie workspace'u: plik proto `source` w module `proto`, zbiór z nim i sumy
+    /// `sums` od sumy pliku `syntax = "proto3";`, z którego zbiór powstał.
+    fn crate_with(source: &[u8], sums: impl Fn(&str) -> String) -> tempfile::TempDir {
+        use buffa::Message as _;
+        use buffa_descriptor::generated::descriptor::{FileDescriptorProto, FileDescriptorSet};
+        use sha2::Digest as _;
+
+        let root = tempfile::tempdir().unwrap();
+        for file in ["buf.yaml", "go.work"] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        std::fs::create_dir_all(root.path().join("proto/a/v1")).unwrap();
+        std::fs::write(root.path().join("proto/a/v1/a.proto"), source).unwrap();
+        let descriptors = root.path().join("crate/descriptors");
+        std::fs::create_dir_all(&descriptors).unwrap();
+        std::fs::write(descriptors.join("files"), "a/v1/a.proto\n").unwrap();
+        let set = FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("a/v1/a.proto".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::fs::write(descriptors.join("set.binpb"), set.encode_to_vec()).unwrap();
+        let sum = super::hex(&sha2::Sha256::digest(b"syntax = \"proto3\";\n"));
+        std::fs::write(descriptors.join("sums"), sums(&sum)).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_descriptors_are_checked_against_their_sources() {
+        let source = b"syntax = \"proto3\";\n";
+        let fresh = crate_with(source, |sum| {
+            format!("# github.com/bufbuild/buf@v1.0.0\n{sum} proto a/v1/a.proto\n")
+        });
+        check(fresh.path().join("crate")).unwrap();
+
+        // Źródło spoza workspace'u ma sumę, której test nie liczy.
+        let outside = crate_with(source, |_| {
+            format!("{} buf.build/x/y:1 a/v1/a.proto\n", "0".repeat(64))
+        });
+        check(outside.path().join("crate")).unwrap();
+
+        let edited = crate_with(b"syntax = \"proto3\";\npackage a.v1;\n", |sum| {
+            format!("{sum} proto a/v1/a.proto\n")
+        });
+        let error = check(edited.path().join("crate")).unwrap_err();
+        assert!(error.0.contains("changed after its descriptors"), "{error}");
+        assert!(
+            error.0.contains("proto-toolchain/tool descriptors"),
+            "{error}"
         );
-        assert!(!fresh.exists());
 
-        std::fs::write(&fresh, b"two").unwrap();
-        replace_if_changed(&fresh, &target).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"two");
-        assert!(!fresh.exists());
+        let empty = crate_with(source, |_| String::new());
+        assert!(check(empty.path().join("crate")).is_err());
+        let other = crate_with(source, |sum| format!("{sum} proto b/v1/b.proto\n"));
+        assert!(check(other.path().join("crate")).is_err());
+        let malformed = crate_with(source, |_| "proto a/v1/a.proto\n".to_owned());
+        assert!(check(malformed.path().join("crate")).is_err());
+
+        let unlisted = crate_with(source, |sum| format!("{sum} proto a/v1/a.proto\n"));
+        std::fs::write(
+            unlisted.path().join("crate/descriptors/files"),
+            "a/v1/a.proto\nb/v1/b.proto\n",
+        )
+        .unwrap();
+        let error = check(unlisted.path().join("crate")).unwrap_err();
+        assert!(error.0.contains("lack b/v1/b.proto"), "{error}");
+    }
+
+    #[test]
+    fn a_package_lists_every_file_of_its_directory() {
+        let source = b"syntax = \"proto3\";\n";
+        let product = crate_with(source, |sum| format!("{sum} proto a/v1/a.proto\n"));
+        check_package(product.path().join("crate")).unwrap();
+
+        std::fs::write(product.path().join("proto/a/v1/b.proto"), source).unwrap();
+        check(product.path().join("crate")).unwrap();
+        let error = check_package(product.path().join("crate")).unwrap_err();
+        assert!(
+            error.0.contains("a/v1/b.proto is in the package"),
+            "{error}"
+        );
     }
 }

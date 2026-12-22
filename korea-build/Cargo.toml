@@ -1,14 +1,17 @@
 [package]
 name = "korea-build"
 version = "0.1.0"
-description = "Korea: generowanie kodu usług z proto w build.rs, z jednego grafu buf workspace'u"
+description = "Korea: generowanie kodu usług z proto w build.rs, z gotowego zbioru opisów crate'a"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+buffa = { workspace = true }
 buffa-build = { workspace = true }
+buffa-descriptor = { workspace = true }
 connectrpc-build = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
