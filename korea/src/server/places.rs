@@ -276,3 +276,77 @@ impl HttpBody for Answer {
         self.body.size_hint()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use tower_service::Service as _;
+
+    use super::{Counted, Place, Places};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Dwa czekające połączenia zamykają dwa bezczynne, a nie dwa razy to samo.
+    #[tokio::test]
+    async fn every_waiting_connection_gets_the_place_of_another_idle_one() {
+        let places = Places::new(3, WAIT);
+        let held: Vec<_> = (0..3).map(|_| places.free().unwrap()).collect();
+        assert!(places.free().is_none());
+        held.iter().for_each(|place| place.unused());
+
+        let waiting = [places.queue().unwrap(), places.queue().unwrap()];
+        let closing: Vec<_> = held.iter().map(|place| place.closing()).collect();
+        let closed = |index: usize| closing[index].is_cancelled();
+        assert_eq!((closed(0), closed(1), closed(2)), (true, true, false));
+        drop(held);
+        for waiting in waiting {
+            assert!(waiting.place().await.is_some());
+        }
+        assert!(places.free().is_some());
+    }
+
+    /// Miejsce przechodzi dalej dowolnie wiele razy: zamknięte połączenie znika ze spisu.
+    #[tokio::test]
+    async fn a_place_goes_from_one_connection_to_the_next() {
+        let places = Places::new(1, WAIT);
+        let mut place = places.free().unwrap();
+        for _ in 0..5 {
+            place.unused();
+            assert!(!place.closing().is_cancelled(), "nobody waits");
+            let waiting = places.queue().unwrap();
+            assert!(place.closing().is_cancelled());
+            drop(place);
+            place = waiting.place().await.unwrap();
+        }
+    }
+
+    /// Połączenie, którego odpowiedź jeszcze idzie, nie jest bezczynne, choć poprzednie wywołanie
+    /// skończyło dawniej niż inne; miejsce oddaje dopiero z końcem odpowiedzi.
+    #[tokio::test]
+    async fn a_connection_with_an_answer_on_its_way_keeps_its_place() {
+        async fn answer(place: &Arc<Place>) -> http::Response<super::Answer> {
+            let mut service = Counted {
+                app: axum::Router::new().fallback(|| async { "answer" }),
+                place: Arc::clone(place),
+            };
+            let Ok(answer) = service.call(http::Request::new(Body::empty())).await;
+            answer
+        }
+
+        let places = Places::new(2, WAIT);
+        let [busy, idle] = [(), ()].map(|()| Arc::new(places.free().unwrap()));
+        drop(answer(&busy).await);
+        drop(answer(&idle).await);
+        let going = answer(&busy).await;
+
+        let _first = places.queue().unwrap();
+        assert!(idle.closing().is_cancelled());
+        let _second = places.queue().unwrap();
+        assert!(!busy.closing().is_cancelled());
+        drop(going);
+        assert!(busy.closing().is_cancelled());
+    }
+}
