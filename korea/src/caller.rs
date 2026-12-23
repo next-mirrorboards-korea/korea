@@ -1,9 +1,11 @@
 //! Dzwoniący z nagłówków `Aura-Caller-*` (FW-184).
 //!
 //! Strażnik sprawdza dzwoniącego (podpis wywołania i delegację, FW-181), usuwa każdy nagłówek
-//! `Aura-Caller-*`, który przysłał klient, i dopisuje trzy swoje:
+//! `Aura-Caller-*`, który przysłał klient, i dopisuje cztery swoje:
 //!
 //! - `Aura-Caller-Identity`: pełna nazwa tożsamości, np. `mania/ala`;
+//! - `Aura-Caller-Number`: numer tożsamości na łańcuchu Mirrorboards, dziesiętnie, od 1, np. `42`;
+//!   nazwa mówi, jak dzwoniący się nazywa, a numerem usługa zapisuje, kim jest;
 //! - `Aura-Caller-Namespace`: nazwa jej przestrzeni, czyli tożsamości najwyższego poziomu,
 //!   np. `mania`;
 //! - `Aura-Caller-Delegation`: rodzaj delegacji, np. `CLIENT`.
@@ -25,18 +27,27 @@
 //! i `-`, najwyżej jeden `/`); pełne reguły nazw (FW-101) stosuje łańcuch, z którego strażnik
 //! bierze tożsamość.
 
+use std::num::NonZeroU64;
+
 use http::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(not(target_arch = "wasm32"))]
 use subtle::ConstantTimeEq;
 
 /// Nagłówek z pełną nazwą tożsamości dzwoniącego.
 pub const IDENTITY_HEADER: &str = "aura-caller-identity";
+/// Nagłówek z numerem tożsamości dzwoniącego.
+pub const NUMBER_HEADER: &str = "aura-caller-number";
 /// Nagłówek z przestrzenią dzwoniącego.
 pub const NAMESPACE_HEADER: &str = "aura-caller-namespace";
 /// Nagłówek z rodzajem delegacji dzwoniącego.
 pub const DELEGATION_HEADER: &str = "aura-caller-delegation";
 /// Wszystkie nagłówki dzwoniącego, w kolejności odczytu po tokenie.
-pub const HEADERS: [&str; 3] = [IDENTITY_HEADER, NAMESPACE_HEADER, DELEGATION_HEADER];
+pub const HEADERS: [&str; 4] = [
+    IDENTITY_HEADER,
+    NUMBER_HEADER,
+    NAMESPACE_HEADER,
+    DELEGATION_HEADER,
+];
 /// Nagłówek z tokenem strażnika.
 pub const TOKEN_HEADER: &str = "aura-guard-token";
 
@@ -272,18 +283,24 @@ impl Delegation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     identity: String,
+    number: NonZeroU64,
     namespace_length: usize,
     delegation: Delegation,
 }
 
 impl Caller {
-    /// Dzwoniący o pełnej nazwie `identity`; przestrzeń to jej pierwsza część.
-    pub fn new(identity: &str, delegation: Delegation) -> Result<Self, CallerError> {
+    /// Dzwoniący o pełnej nazwie `identity` i numerze `number`, od 1; przestrzeń to pierwsza część
+    /// nazwy.
+    pub fn new(identity: &str, number: u64, delegation: Delegation) -> Result<Self, CallerError> {
         let namespace = namespace(identity).ok_or(CallerError::Invalid {
             header: IDENTITY_HEADER,
         })?;
+        let number = NonZeroU64::new(number).ok_or(CallerError::Invalid {
+            header: NUMBER_HEADER,
+        })?;
         Ok(Self {
             identity: identity.to_owned(),
+            number,
             namespace_length: namespace.len(),
             delegation,
         })
@@ -304,11 +321,15 @@ impl Caller {
         token.check(given.as_bytes())?;
 
         let identity = single(headers, IDENTITY_HEADER)?;
+        let number = single(headers, NUMBER_HEADER)?;
         let namespace_value = single(headers, NAMESPACE_HEADER)?;
         let delegation = single(headers, DELEGATION_HEADER)?;
 
         let caller = Self::new(
             identity,
+            decimal(number).ok_or(CallerError::Invalid {
+                header: NUMBER_HEADER,
+            })?,
             Delegation::parse(delegation).ok_or(CallerError::Invalid {
                 header: DELEGATION_HEADER,
             })?,
@@ -328,6 +349,11 @@ impl Caller {
         &self.identity
     }
 
+    /// Numer tożsamości, od 1: tym numerem usługa zapisuje, czyje są dane i kto ma rolę.
+    pub fn number(&self) -> u64 {
+        self.number.get()
+    }
+
     /// Przestrzeń, np. `mania`.
     pub fn namespace(&self) -> &str {
         &self.identity[..self.namespace_length]
@@ -338,18 +364,20 @@ impl Caller {
         self.delegation
     }
 
-    /// Zapisuje trzy nagłówki dzwoniącego i token strażnika `token` w miejsce nagłówków o tych
+    /// Zapisuje cztery nagłówki dzwoniącego i token strażnika `token` w miejsce nagłówków o tych
     /// nazwach.
     pub fn write(&self, headers: &mut HeaderMap, token: &GuardToken) {
         let value = HeaderValue::from_str(&token.0).expect("a guard token is a header value");
         headers.insert(HeaderName::from_static(TOKEN_HEADER), value);
 
+        let number = self.number.to_string();
         for (name, value) in [
             (IDENTITY_HEADER, self.identity()),
+            (NUMBER_HEADER, &number),
             (NAMESPACE_HEADER, self.namespace()),
             (DELEGATION_HEADER, self.delegation.as_str()),
         ] {
-            // Wartości mają postać nazwy albo rodzaju, więc są poprawnym nagłówkiem.
+            // Wartości mają postać nazwy, liczby albo rodzaju, więc są poprawnym nagłówkiem.
             let value = HeaderValue::from_str(value).expect("a caller value is a header value");
             headers.insert(HeaderName::from_static(name), value);
         }
@@ -384,6 +412,17 @@ fn single<'a>(headers: &'a HeaderMap, header: &'static str) -> Result<&'a str, C
         return Err(CallerError::Repeated { header });
     }
     value.to_str().map_err(|_| CallerError::Invalid { header })
+}
+
+/// Liczba dziesiętna w jedynym zapisie, który pisze strażnik: same cyfry, bez zera na początku.
+#[cfg(not(target_arch = "wasm32"))]
+fn decimal(text: &str) -> Option<u64> {
+    let first = *text.as_bytes().first()?;
+    // Pierwsza cyfra od 1 odrzuca znak i zero wiodące; `parse` każdy inny znak.
+    (b'1'..=b'9')
+        .contains(&first)
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 /// Przestrzeń nazwy `identity`: `mania` albo `mania/ala` daje `mania`; dla napisu, który nie ma
