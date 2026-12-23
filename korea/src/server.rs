@@ -9,7 +9,7 @@
 //! się nie zamyka, a połączenia prowadzi pętla connectrpc (`connectrpc::axum::serve`).
 //!
 //! Serwis HTTP stoi na porcie, do którego łączą się obcy, więc serwer trzyma go w granicach
-//! [`Limits`]: liczy połączenia, ogłasza małe okna i przyjmuje samo HTTP/2 od pierwszego bajtu.
+//! [`Limits`]: liczy połączenia, dla nowego ponad granicę łagodnie zamyka bezczynne, ogłasza małe okna i przyjmuje samo HTTP/2 od pierwszego bajtu.
 //! Sondy na tym porcie nie ma: każde żądanie dostaje serwis. Połączenia przyjmuje własna pętla,
 //! a każde prowadzi `connectrpc::server::serve_connection`.
 //!
@@ -45,12 +45,15 @@ use futures::StreamExt;
 use http::{HeaderValue, StatusCode, header};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
 use crate::envelope::{Envelope, EnvelopeError, NonZeroDuration};
+
+mod places;
+
+use places::{Counted, Places};
 
 /// Koperta serwera.
 #[derive(Debug, Clone, PartialEq, Eq, crate::Envelope)]
@@ -83,9 +86,12 @@ pub struct ServerEnvelope {
 /// przeczyta; do ich sumy dochodzi narzut biblioteki HTTP na ramki i nagłówki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Najwięcej otwartych połączeń; następne serwer zamyka od razu, żeby łączący się dostał błąd,
-    /// a nie ciszę.
+    /// Najwięcej otwartych połączeń. Dla następnego serwer łagodnie zamyka najdłużej bezczynne
+    /// (bez wywołań w toku).
     pub connections: usize,
+    /// Najdłuższe czekanie połączenia ponad granicę na miejsce; potem serwer je zamyka, żeby łączący
+    /// się dostał błąd, a nie ciszę.
+    pub wait: Duration,
     /// Najwięcej równoczesnych strumieni (wywołań) na jedno połączenie.
     pub streams: NonZeroU32,
     /// Najwięcej nieprzeczytanych bajtów ciała jednego strumienia (okno strumienia HTTP/2).
@@ -96,7 +102,8 @@ pub struct Limits {
     pub header_list: u32,
     /// Bufor jądra na odbiór i osobno na wysyłkę jednego połączenia. Linux liczy podwójną wartość.
     pub socket_buffer: usize,
-    /// Najdłuższe czekanie na wstęp HTTP/2 od otwarcia połączenia.
+    /// Najdłuższe czekanie na wstęp HTTP/2 od otwarcia połączenia, a po nim na pierwsze wywołanie:
+    /// bez niego połączenie liczy się jak bezczynne.
     pub preface: Duration,
     /// Po takim czasie bez żadnego żądania w toku serwer łagodnie zamyka połączenie.
     pub idle: Duration,
@@ -108,6 +115,9 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Odpowiedź na początek, który nie jest wstępem HTTP/2: krótka i czytelna dla klienta HTTP/1.1.
 const NOT_HTTP2: &[u8] =
     b"HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+/// Bufor jądra na odbiór i osobno na wysyłkę połączenia, które czeka na miejsce.
+const WAITING_BUFFER: usize = 4 * 1024;
 
 /// Przerwa po błędzie `accept` (np. brak deskryptorów), zanim serwer spróbuje znowu.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -361,7 +371,7 @@ async fn accept(
         .with_max_concurrent_streams(limits.streams.get())
         .with_header_read_timeout(limits.preface)
         .with_max_connection_idle(limits.idle);
-    let places = Arc::new(Semaphore::new(limits.connections));
+    let places = Places::new(limits.connections, limits.wait);
     let refusals = Arc::new(Refusals::default());
     let mut connections = JoinSet::new();
     loop {
@@ -384,18 +394,40 @@ async fn accept(
                 continue;
             }
         };
-        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
-            refusals.log("every place for a connection is taken");
-            continue;
+        let place = places.free();
+        let waiting = if place.is_none() {
+            places.queue()
+        } else {
+            None
         };
-        if let Err(error) = bounded(&stream, limits.socket_buffer) {
-            tracing::warn!(%error, "the buffers of a connection");
+        if place.is_none() && waiting.is_none() {
+            refusals.log("too many connections wait for a place");
             continue;
         }
         let (app, config, stop) = (app.clone(), config.clone(), stop.clone());
         let refusals = Arc::clone(&refusals);
         connections.spawn(async move {
-            let _place = place;
+            let place = match waiting {
+                None => place,
+                Some(waiting) => {
+                    if let Err(error) = bounded(&stream, WAITING_BUFFER) {
+                        tracing::warn!(%error, "the buffers of a connection");
+                        return;
+                    }
+                    tokio::select! {
+                        place = waiting.place() => place,
+                        () = stop.cancelled() => return,
+                    }
+                }
+            };
+            let Some(place) = place.map(Arc::new) else {
+                refusals.log("every place for a connection is taken");
+                return;
+            };
+            if let Err(error) = bounded(&stream, limits.socket_buffer) {
+                tracing::warn!(%error, "the buffers of a connection");
+                return;
+            }
             let mut stream = stream;
             let opened = tokio::select! {
                 opened = tokio::time::timeout(limits.preface, speaks_http2(&stream)) => opened,
@@ -403,14 +435,29 @@ async fn accept(
             };
             match opened {
                 Ok(Ok(true)) => {
-                    connectrpc::server::serve_connection(
-                        stream,
-                        ConnectionInfo::new().with_peer_addr(peer),
+                    let ending = {
+                        let closing = place.closing();
+                        async move {
+                            tokio::select! {
+                                () = closing.cancelled() => {}
+                                () = stop.cancelled() => {}
+                            }
+                        }
+                    };
+                    let unused = async {
+                        tokio::time::sleep(limits.preface).await;
+                        place.unused();
+                        std::future::pending::<()>().await;
+                    };
+                    let app = Counted {
                         app,
-                        config,
-                        stop.cancelled_owned(),
-                    )
-                    .await;
+                        place: Arc::clone(&place),
+                    };
+                    let peer = ConnectionInfo::new().with_peer_addr(peer);
+                    tokio::select! {
+                        _ = connectrpc::server::serve_connection(stream, peer, app, config, ending) => {}
+                        () = unused => {}
+                    }
                 }
                 Ok(Ok(false)) => {
                     refusals.log("a connection does not speak HTTP/2");

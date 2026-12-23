@@ -24,7 +24,9 @@ kopertę, dziennik, sygnały i zamykanie w krokach.
 `run_http` stoi na porcie, do którego łączą się obcy: serwis dostaje każde żądanie, sondy tam nie ma,
 a serwer trzyma granice `korea::server::Limits`:
 
-- liczba połączeń; ponad nią serwer zamyka nowe od razu,
+- liczba połączeń: dla nowego ponad nią serwer łagodnie zamyka najdłużej bezczynne, a gdy wszystkie
+  mają wywołania w toku, nowe czeka, aż któreś je skończy; po terminie czekania, albo gdy czekają już
+  64, serwer je zamyka,
 - liczba strumieni i okna HTTP/2, lista nagłówków, bufory gniazda w jądrze,
 - samo HTTP/2: inny początek niż wstęp HTTP/2 dostaje `505` i koniec, bez czytania reszty,
 - termin wstępu i czas bezczynności, po którym połączenie się kończy.

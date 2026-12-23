@@ -8,10 +8,10 @@ use std::future::Ready;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use connectrpc::client::{ClientTransport, Http2Connection, full_body};
+use connectrpc::client::{ClientTransport, Http2Connection, SharedHttp2Connection, full_body};
 use http_body_util::BodyExt;
 use korea::envelope::{Envelope, Variables};
 use korea::server::{Limits, Server, ServerEnvelope, ServerError};
@@ -20,7 +20,13 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-/// Serwis, który odpowiada metodą, ścieżką i ciałem żądania.
+/// Ścieżka, na której ciało odpowiedzi czeka na koniec ciała żądania.
+const HOLD: &str = "/hold";
+
+/// Ścieżka, na której odpowiedzią jest adres dzwoniącego.
+const PEER: &str = "/peer";
+
+/// Serwis, który odpowiada metodą i ścieżką żądania.
 #[derive(Clone)]
 struct Mirror;
 
@@ -28,7 +34,7 @@ impl<B> tower_service::Service<http::Request<B>> for Mirror
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
 {
-    type Response = http::Response<String>;
+    type Response = http::Response<axum::body::Body>;
     type Error = Infallible;
     type Future = Ready<Result<Self::Response, Infallible>>;
 
@@ -37,8 +43,23 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let line = format!("{} {}", request.method(), request.uri().path());
-        std::future::ready(Ok(http::Response::new(line)))
+        let body = if request.uri().path() == HOLD {
+            let ended = request.into_body().collect();
+            let held = futures::stream::once(async move {
+                let ended = ended.await.map_err(|_| std::io::Error::other("a body"));
+                ended.map(|_| "held")
+            });
+            axum::body::Body::from_stream(held)
+        } else if request.uri().path() == PEER {
+            let peer = request.extensions().get::<connectrpc::server::PeerAddr>();
+            peer.expect("the server names the peer")
+                .0
+                .to_string()
+                .into()
+        } else {
+            format!("{} {}", request.method(), request.uri().path()).into()
+        };
+        std::future::ready(Ok(http::Response::new(body)))
     }
 }
 
@@ -47,6 +68,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Granice, w których mieszczą się wszystkie testy poza tym, który sprawdza daną granicę.
 const LIMITS: Limits = Limits {
     connections: 4,
+    wait: Duration::from_millis(200),
     streams: NonZeroU32::new(8).unwrap(),
     stream_window: 16 * 1024,
     connection_window: 128 * 1024,
@@ -86,20 +108,21 @@ impl Serving {
         }
     }
 
-    async fn connect(&self) -> Http2Connection {
+    async fn connect(&self) -> SharedHttp2Connection {
         let uri = format!("http://{}", self.address).parse().unwrap();
         tokio::time::timeout(PATIENCE, Http2Connection::connect_plaintext(uri))
             .await
             .unwrap()
             .unwrap()
+            .shared(4)
     }
 
     /// Odpowiedź na `path` tym połączeniem; błąd jako napis.
-    async fn ask(&self, connection: Http2Connection, path: &str) -> Result<Bytes, String> {
+    async fn ask(&self, connection: SharedHttp2Connection, path: &str) -> Result<Bytes, String> {
         let request = http::Request::post(format!("http://{}{path}", self.address))
             .body(full_body(Bytes::from_static(b"body")))
             .unwrap();
-        let response = tokio::time::timeout(PATIENCE, connection.shared(4).send(request))
+        let response = tokio::time::timeout(PATIENCE, connection.send(request))
             .await
             .unwrap()
             .map_err(|error| error.to_string())?;
@@ -119,6 +142,16 @@ impl Serving {
             .unwrap()
             .expect("the server stops without an error");
     }
+}
+
+/// Ciało żądania, które kończy się dopiero, gdy zniknie pierwsza wartość.
+fn held_body() -> (oneshot::Sender<()>, connectrpc::client::ClientBody) {
+    let (hold, held) = oneshot::channel::<()>();
+    let end = futures::stream::once(async move {
+        let _ = held.await;
+        Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(Bytes::new()))
+    });
+    (hold, http_body_util::StreamBody::new(end).boxed())
 }
 
 /// Wszystko, co serwer odpowie na surowe `bytes`, aż zamknie połączenie.
@@ -150,7 +183,8 @@ async fn a_http_service_gets_every_request_and_there_is_no_probe() {
     serving.end().await;
 }
 
-/// Połączenie ponad granicę serwer zamyka od razu, a miejsce wraca z końcem innego.
+/// Połączenie ponad granicę, na które nikt nie zwolnił miejsca, serwer zamyka po czekaniu, a miejsce
+/// wraca z końcem innego.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_over_the_limit_is_closed_and_a_place_comes_back() {
     let serving = Serving::start(Limits {
@@ -158,27 +192,192 @@ async fn a_connection_over_the_limit_is_closed_and_a_place_comes_back() {
         ..LIMITS
     })
     .await;
-    // Ciche połączenia zajmują miejsca tak samo jak te z żądaniami.
+    // Ciche połączenia zajmują miejsca do terminu wstępu, więc nikomu ich nie oddają.
     let silent = TcpStream::connect(serving.address).await.unwrap();
     let mut held = TcpStream::connect(serving.address).await.unwrap();
     held.write_all(b"PRI * HT").await.unwrap();
+    let asked = Instant::now();
     assert_eq!(raw(serving.address, b"").await, b"");
+    assert!(asked.elapsed() >= LIMITS.wait, "it did not wait");
 
     drop(silent);
-    let answer = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let uri = format!("http://{}", serving.address).parse().unwrap();
-            if let Ok(connection) = Http2Connection::connect_plaintext(uri).await
-                && let Ok(body) = serving.ask(connection, "/").await
-            {
-                return body;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let connection = serving.connect().await;
+    assert_eq!(
+        serving.ask(connection, "/").await.unwrap(),
+        b"POST /".as_slice()
+    );
+    drop(held);
+    serving.end().await;
+}
+
+/// Brama otwiera połączenie z każdego wątku: gdy bezczynne trzymają wszystkie miejsca, nowe dostają
+/// je po kolei od najdłużej bezczynnych, a żadne wywołanie nie przepada.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_connection_gets_the_place_of_the_longest_idle_one() {
+    let serving = Serving::start(Limits {
+        connections: 2,
+        wait: PATIENCE,
+        ..LIMITS
     })
-    .await
-    .expect("a place comes back");
-    assert_eq!(answer, b"POST /".as_slice());
+    .await;
+    // Klient łączy się sam od nowa, więc o tym, czyje połączenie serwer zamknął, mówi port klienta.
+    let (first, second) = (serving.connect().await, serving.connect().await);
+    let one = serving.ask(first.clone(), PEER).await.unwrap();
+    let two = serving.ask(second.clone(), PEER).await.unwrap();
+    // Drugie jest teraz dłużej bezczynne niż pierwsze.
+    assert_eq!(serving.ask(first.clone(), PEER).await.unwrap(), one);
+
+    let third = serving.connect().await;
+    let three = serving.ask(third.clone(), PEER).await.unwrap();
+    assert_eq!(serving.ask(first, PEER).await.unwrap(), one);
+    assert_eq!(serving.ask(third, PEER).await.unwrap(), three);
+    assert_ne!(serving.ask(second, PEER).await.unwrap(), two);
+    serving.end().await;
+}
+
+/// Połączenie bez żadnego wywołania trzyma miejsce tylko do terminu wstępu.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_no_call_gives_its_place_up() {
+    let preface = Duration::from_millis(300);
+    let serving = Serving::start(Limits {
+        connections: 1,
+        wait: PATIENCE,
+        preface,
+        ..LIMITS
+    })
+    .await;
+    let opened = Instant::now();
+    let unused = serving.connect().await;
+    let next = serving.connect().await;
+    serving.ask(next, "/").await.unwrap();
+    assert!(
+        opened.elapsed() >= preface,
+        "a new connection lost its place"
+    );
+    drop(unused);
+    serving.end().await;
+}
+
+/// Gdy wszystkie połączenia mają wywołania w toku, nowe czeka, aż któreś je skończy; ani wywołanie,
+/// ani jego odpowiedź się nie urywa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_a_call_keeps_its_place_until_the_call_ends() {
+    let serving = Serving::start(Limits {
+        connections: 1,
+        wait: PATIENCE,
+        ..LIMITS
+    })
+    .await;
+    let connection = serving.connect().await;
+    // Odpowiedź idzie dopiero po żądaniu z całym ciałem ([`Mirror`]), a jej ciało czeka na odbiór.
+    let (body, pending) = held_body();
+    let request = http::Request::post(format!("http://{}{HOLD}", serving.address))
+        .body(pending)
+        .unwrap();
+    let response = tokio::time::timeout(PATIENCE, connection.send(request))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let address = serving.address;
+    let uri = format!("http://{address}").parse().unwrap();
+    let next = tokio::spawn(async move {
+        let connection = Http2Connection::connect_plaintext(uri).await.unwrap();
+        let request = http::Request::post(format!("http://{address}/next"))
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        connection.shared(4).send(request).await.unwrap().status()
+    });
+    tokio::time::sleep(LIMITS.wait).await;
+    assert!(!next.is_finished(), "it took the place of a call");
+
+    drop(body);
+    let whole = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(whole, b"held".as_slice());
+    let next = tokio::time::timeout(PATIENCE, next).await;
+    assert_eq!(next.unwrap().unwrap(), http::StatusCode::OK);
+    serving.end().await;
+}
+
+/// Tyle połączeń, ile otwiera brama z wieloma wątkami, przy ośmiu miejscach: każde wysyła wywołania
+/// raz za razem i każde wywołanie dostaje odpowiedź, także to, które minęło się z `GOAWAY`.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_connections_share_the_places_and_no_call_is_lost() {
+    let serving = Serving::start(Limits {
+        connections: 8,
+        wait: PATIENCE,
+        ..LIMITS
+    })
+    .await;
+    let callers = (0..40).map(|_| async {
+        for _ in 0..20 {
+            let connection = serving.connect().await;
+            serving.ask(connection, "/").await.unwrap();
+        }
+    });
+    futures::future::join_all(callers).await;
+    serving.end().await;
+}
+
+/// Obcy, którzy bez przerwy otwierają połączenia i niczego nie wołają, zabierają miejsca bezczynnym,
+/// ale nie wywołaniom: każde wywołanie innych dostaje odpowiedź, najwyżej później.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_without_calls_take_no_call_of_others() {
+    let serving = Serving::start(Limits {
+        connections: 4,
+        wait: PATIENCE,
+        preface: Duration::from_millis(50),
+        ..LIMITS
+    })
+    .await;
+    let address = serving.address;
+    let strangers: Vec<_> = (0..12)
+        .map(|_| {
+            tokio::spawn(async move {
+                loop {
+                    let mut stream = TcpStream::connect(address).await.unwrap();
+                    let _ = stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        })
+        .collect();
+    let callers = (0..8).map(|_| async {
+        let connection = serving.connect().await;
+        for _ in 0..30 {
+            serving.ask(connection.clone(), "/").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    futures::future::join_all(callers).await;
+    strangers.iter().for_each(JoinHandle::abort);
+    serving.end().await;
+}
+
+/// Kolejka też ma granicę, więc połączenia ponad nią serwer zamyka od razu.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_queue_for_a_place_has_its_bound() {
+    const QUEUE: usize = 64;
+
+    let serving = Serving::start(Limits {
+        connections: 1,
+        wait: PATIENCE,
+        ..LIMITS
+    })
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..=QUEUE {
+        held.push(TcpStream::connect(serving.address).await.unwrap());
+        // Serwer przyjmuje po kolei, więc każde z tych jest przed następnym.
+    }
+    let asked = Instant::now();
+    assert_eq!(raw(serving.address, b"").await, b"");
+    assert!(asked.elapsed() < PATIENCE / 2, "it waited");
+    // Pozostałe dalej czekają: żadne nie jest zamknięte.
+    for stream in &held {
+        let read = stream.try_read(&mut [0]).unwrap_err();
+        assert_eq!(read.kind(), std::io::ErrorKind::WouldBlock);
+    }
     drop(held);
     serving.end().await;
 }

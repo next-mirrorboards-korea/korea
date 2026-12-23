@@ -1,0 +1,278 @@
+//! Miejsca na połączenia portu, do którego łączą się obcy ([`Limits::connections`]).
+//!
+//! Ile połączeń otworzy brama przed serwerem, zależy od jej wątków, a nie od liczby wywołań. Dlatego
+//! połączenie ponad granicę nie odpada od razu: serwer łagodnie zamyka najdłużej bezczynne, a nowe
+//! czeka na jego miejsce. Gdy wszystkie mają wywołania w toku, pierwsze, które je skończy, oddaje
+//! miejsce. Wywołania w toku i te, które klient wysłał, zanim przeczytał `GOAWAY`, dobiegają końca.
+//!
+//! [`Limits::connections`]: super::Limits::connections
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use axum::body::{Body, HttpBody};
+use axum::response::Response;
+use bytes::Bytes;
+use http_body::{Frame, SizeHint};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tower_service::Service;
+
+/// Najwięcej połączeń, które naraz czekają na miejsce; dalsze serwer zamyka od razu.
+pub const MOST_WAITING: usize = 64;
+
+/// Miejsca jednego portu.
+pub struct Places {
+    free: Arc<Semaphore>,
+    wait: Duration,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    seats: BTreeMap<u64, Seat>,
+    /// Kolejny numer: miejsca albo chwili, w której połączenie zostało bez wywołań.
+    next: u64,
+    waiting: usize,
+}
+
+/// Połączenie, które ma miejsce.
+struct Seat {
+    calls: usize,
+    /// Od kiedy jest bez wywołań; `None`, dopóki nie skończyło pierwszego: świeże połączenie właśnie
+    /// ma je przynieść, a zamknięte przed nim zgubiłoby je. Bez żadnego wywołania ma swój termin
+    /// ([`Place::unused`]).
+    idle: Option<u64>,
+    closing: bool,
+    close: CancellationToken,
+}
+
+impl State {
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Zamyka tyle najdłużej bezczynnych połączeń, ile czeka na miejsce.
+    fn make_room(&mut self) {
+        let mut closing = self.seats.values().filter(|seat| seat.closing).count();
+        while closing < self.waiting {
+            let free = |seat: &&mut Seat| !seat.closing && seat.calls == 0 && seat.idle.is_some();
+            let Some(seat) = self
+                .seats
+                .values_mut()
+                .filter(free)
+                .min_by_key(|seat| seat.idle)
+            else {
+                return;
+            };
+            seat.closing = true;
+            seat.close.cancel();
+            closing += 1;
+        }
+    }
+}
+
+impl Places {
+    /// `most` miejsc; na wolne połączenie czeka najwyżej `wait`.
+    pub fn new(most: usize, wait: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            free: Arc::new(Semaphore::new(most)),
+            wait,
+            state: Mutex::default(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("the lock of the places is not poisoned")
+    }
+
+    /// Wolne miejsce, jeśli jest.
+    pub fn free(self: &Arc<Self>) -> Option<Place> {
+        let permit = Arc::clone(&self.free).try_acquire_owned().ok()?;
+        Some(self.seat(permit))
+    }
+
+    /// Kolejka do miejsca; `None`, gdy czeka już [`MOST_WAITING`] połączeń.
+    pub fn queue(self: &Arc<Self>) -> Option<Waiting> {
+        let mut state = self.state();
+        if state.waiting == MOST_WAITING {
+            return None;
+        }
+        state.waiting += 1;
+        state.make_room();
+        drop(state);
+        Some(Waiting(Arc::clone(self)))
+    }
+
+    fn seat(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> Place {
+        let close = CancellationToken::new();
+        let mut state = self.state();
+        let id = state.number();
+        let seat = Seat {
+            calls: 0,
+            idle: None,
+            closing: false,
+            close: close.clone(),
+        };
+        state.seats.insert(id, seat);
+        drop(state);
+        Place {
+            id,
+            close,
+            places: Arc::clone(self),
+            _permit: permit,
+        }
+    }
+}
+
+/// Połączenie w kolejce; porzucone z niej wychodzi.
+pub struct Waiting(Arc<Places>);
+
+impl Waiting {
+    /// Miejsce, gdy zwolni się na czas.
+    pub async fn place(self) -> Option<Place> {
+        let free = Arc::clone(&self.0.free).acquire_owned();
+        let permit = tokio::time::timeout(self.0.wait, free).await.ok()?.ok()?;
+        Some(self.0.seat(permit))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.state().waiting -= 1;
+    }
+}
+
+/// Miejsce jednego połączenia; porzucone wraca do puli.
+pub struct Place {
+    id: u64,
+    close: CancellationToken,
+    places: Arc<Places>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Place {
+    /// Połączenie nie przyniosło żadnego wywołania na czas, więc odtąd liczy się jak bezczynne.
+    pub fn unused(&self) {
+        self.change(|seat, now| {
+            seat.idle.get_or_insert(now);
+        });
+    }
+
+    /// Spełnia się, gdy połączenie ma oddać miejsce.
+    pub fn closing(&self) -> CancellationToken {
+        self.close.clone()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Seat, u64)) {
+        let mut state = self.places.state();
+        let now = state.number();
+        if let Some(seat) = state.seats.get_mut(&self.id) {
+            change(seat, now);
+        }
+        state.make_room();
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.places.state().seats.remove(&self.id);
+    }
+}
+
+/// Jedno wywołanie w toku na połączeniu.
+struct Call(Arc<Place>);
+
+impl Call {
+    fn on(place: &Arc<Place>) -> Self {
+        place.change(|seat, _| seat.calls += 1);
+        Self(Arc::clone(place))
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.0.change(|seat, now| {
+            seat.calls -= 1;
+            seat.idle = Some(now);
+        });
+    }
+}
+
+/// Serwis jednego połączenia, który liczy jego wywołania w toku: od żądania do końca ciała odpowiedzi.
+#[derive(Clone)]
+pub struct Counted {
+    pub app: axum::Router,
+    pub place: Arc<Place>,
+}
+
+impl<B> Service<http::Request<B>> for Counted
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    type Response = http::Response<Answer>;
+    type Error = Infallible;
+    type Future = Answering<<axum::Router as Service<http::Request<B>>>::Future>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Service::<http::Request<B>>::poll_ready(&mut self.app, context)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let call = Call::on(&self.place);
+        Answering {
+            answer: Box::pin(self.app.call(request)),
+            call: Some(call),
+        }
+    }
+}
+
+/// Odpowiedź, na którą czeka wywołanie.
+pub struct Answering<F> {
+    answer: Pin<Box<F>>,
+    call: Option<Call>,
+}
+
+impl<F: Future<Output = Result<Response, Infallible>>> Future for Answering<F> {
+    type Output = Result<http::Response<Answer>, Infallible>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(answer) = ready!(self.answer.as_mut().poll(context));
+        let call = self.call.take();
+        Poll::Ready(Ok(answer.map(|body| Answer { body, _call: call })))
+    }
+}
+
+/// Ciało odpowiedzi, które do końca trzyma swoje wywołanie.
+pub struct Answer {
+    body: Body,
+    _call: Option<Call>,
+}
+
+impl HttpBody for Answer {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
