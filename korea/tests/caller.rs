@@ -117,6 +117,21 @@ fn new_refuses_a_name_that_is_not_an_identity_name_and_the_number_0() {
     );
 }
 
+/// Usługa za strażnikiem odróżnia klucz urządzenia od klucza działającej usługi.
+#[test]
+fn both_kinds_of_a_delegation_are_written_and_read() {
+    for (delegation, text) in [
+        (Delegation::Client, "CLIENT"),
+        (Delegation::Service, "SERVICE"),
+    ] {
+        let caller = Caller::new("mania/echo", 42, delegation).unwrap();
+        let mut map = HeaderMap::new();
+        caller.write(&mut map, &guard());
+        assert_eq!(map[caller::DELEGATION_HEADER], text);
+        assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
+    }
+}
+
 /// Numer ma jeden zapis: inny tekst tej samej liczby też odpada.
 #[test]
 fn a_number_is_read_only_in_the_form_the_guard_writes() {
@@ -223,7 +238,8 @@ fn a_value_of_the_wrong_form_is_refused_by_its_header() {
         ("mania/ala", "ala", "CLIENT", caller::NAMESPACE_HEADER),
         ("mania/ala", "mania/ala", "CLIENT", caller::NAMESPACE_HEADER),
         ("mania", "mania", "client", caller::DELEGATION_HEADER),
-        ("mania", "mania", "SERVICE", caller::DELEGATION_HEADER),
+        ("mania", "mania", "service", caller::DELEGATION_HEADER),
+        ("mania", "mania", "DEVICE", caller::DELEGATION_HEADER),
         ("mania", "mania", "", caller::DELEGATION_HEADER),
     ] {
         let map = headers(&[

@@ -8,7 +8,8 @@
 //!   nazwa mówi, jak dzwoniący się nazywa, a numerem usługa zapisuje, kim jest;
 //! - `Aura-Caller-Namespace`: nazwa jej przestrzeni, czyli tożsamości najwyższego poziomu,
 //!   np. `mania`;
-//! - `Aura-Caller-Delegation`: rodzaj delegacji, np. `CLIENT`.
+//! - `Aura-Caller-Delegation`: rodzaj delegacji: `CLIENT` (klucz urządzenia) albo `SERVICE` (klucz
+//!   działającej usługi).
 //!
 //! Nagłówkom wierzy się tylko z tokenem strażnika (`Aura-Guard-Token`, [`GuardToken`]): wspólnym
 //! sekretem strażnika i usługi za nim. Strażnik losuje go przy każdym starcie i zapisuje
@@ -260,6 +261,8 @@ fn read_token(file: std::fs::File) -> Result<GuardToken, CallerError> {
 pub enum Delegation {
     /// Klucz urządzenia, którym podpisuje `x` (`CLIENT`).
     Client,
+    /// Klucz działającej usługi (`SERVICE`): dzwoni usługa tej tożsamości, a nie osoba ani narzędzie.
+    Service,
 }
 
 impl Delegation {
@@ -267,6 +270,7 @@ impl Delegation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Client => "CLIENT",
+            Self::Service => "SERVICE",
         }
     }
 
@@ -274,6 +278,7 @@ impl Delegation {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "CLIENT" => Some(Self::Client),
+            "SERVICE" => Some(Self::Service),
             _ => None,
         }
     }
