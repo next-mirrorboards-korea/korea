@@ -1,20 +1,24 @@
-//! Serwer z jednym serwisem HTTP (`Server::serve_http`): serwis dostaje każde żądanie poza
-//! sondą zdrowia, sonda działa jak przy typowanych usługach, a zamknięcie jest łagodne.
+//! Serwer z jednym serwisem HTTP (`Server::serve_http`): serwis dostaje każde żądanie, połączenia
+//! trzymają się granic (`Limits`), a zamknięcie jest łagodne.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::convert::Infallible;
 use std::future::Ready;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use connectrpc::Protocol;
-use connectrpc::client::{ClientConfig, ClientTransport, HttpClient, full_body};
-use connectrpc_health::wire::{HealthCheckRequest, ServingStatus};
+use connectrpc::client::{ClientTransport, Http2Connection, full_body};
 use http_body_util::BodyExt;
 use korea::envelope::{Envelope, Variables};
-use korea::server::{Server, ServerEnvelope};
+use korea::server::{Limits, Server, ServerEnvelope, ServerError};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Serwis, który odpowiada metodą, ścieżką i ciałem żądania.
 #[derive(Clone)]
@@ -40,75 +44,228 @@ where
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_http_service_gets_every_request_but_the_health_probe() {
-    let envelope = ServerEnvelope::read(&Variables::from_pairs([
-        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
-        ("KOREA_SERVER_SHUTDOWN_NOTICE", "100ms"),
-    ]))
-    .unwrap();
-    let server = Server::bind(&envelope).await.unwrap();
-    let uri: http::Uri = format!("http://{}", server.local_addr()).parse().unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(
-        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
-            let _ = stopped.await;
-        }),
-    );
+/// Granice, w których mieszczą się wszystkie testy poza tym, który sprawdza daną granicę.
+const LIMITS: Limits = Limits {
+    connections: 4,
+    streams: NonZeroU32::new(8).unwrap(),
+    stream_window: 16 * 1024,
+    connection_window: 64 * 1024,
+    header_list: 8 * 1024,
+    socket_buffer: 64 * 1024,
+    preface: PATIENCE,
+    idle: Duration::from_secs(60),
+};
 
-    let client = HttpClient::plaintext();
-    for path in [
-        "/xboards.echo.v1.Echo/Say",
-        "/",
-        "/grpc.health.v1.Health/Other",
-    ] {
-        let request = http::Request::post(format!("{uri}{}", &path[1..]))
-            .body(full_body(Bytes::from_static(b"body")))
-            .unwrap();
-        let response = tokio::time::timeout(PATIENCE, client.send(request))
-            .await
-            .unwrap()
-            .unwrap();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body, format!("POST {path}").as_bytes(), "{path}");
+/// Działający serwer z [`Mirror`]: adres, koniec i wynik.
+struct Serving {
+    address: SocketAddr,
+    stop: oneshot::Sender<()>,
+    served: JoinHandle<Result<(), ServerError>>,
+}
+
+impl Serving {
+    async fn start(limits: Limits) -> Self {
+        let envelope = ServerEnvelope::read(&Variables::from_pairs([
+            ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+            ("KOREA_SERVER_SHUTDOWN_NOTICE", "100ms"),
+        ]))
+        .unwrap();
+        Self::on(Server::bind(&envelope).await.unwrap(), limits)
     }
 
-    let connection = connectrpc::client::Http2Connection::connect_plaintext(uri.clone())
-        .await
-        .unwrap()
-        .shared(4);
-    let grpc = connectrpc_health::HealthClient::new(
-        connection,
-        ClientConfig::new(uri.clone()).with_protocol(Protocol::Grpc),
-    );
-    let connect = connectrpc_health::HealthClient::new(
-        HttpClient::plaintext(),
-        ClientConfig::new(uri.clone()).with_protocol(Protocol::Connect),
-    );
-    for service in ["", "aura.test.v1.Test"] {
-        let request = || HealthCheckRequest {
-            service: service.to_owned(),
-        };
-        let statuses = [
-            tokio::time::timeout(PATIENCE, grpc.check(request())).await,
-            tokio::time::timeout(PATIENCE, connect.check(request())).await,
-        ];
-        for status in statuses {
-            let status = status.unwrap().unwrap().into_owned().status;
-            assert_eq!(
-                status.to_i32(),
-                ServingStatus::SERVING as i32,
-                "{service:?}"
-            );
+    fn on(server: Server, limits: Limits) -> Self {
+        let address = server.local_addr();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = tokio::spawn(server.serve_http(Mirror, limits, async move {
+            let _ = stopped.await;
+        }));
+        Self {
+            address,
+            stop,
+            served,
         }
     }
 
-    drop(stop);
-    tokio::time::timeout(PATIENCE, served)
+    async fn connect(&self) -> Http2Connection {
+        let uri = format!("http://{}", self.address).parse().unwrap();
+        tokio::time::timeout(PATIENCE, Http2Connection::connect_plaintext(uri))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Odpowiedź na `path` tym połączeniem; błąd jako napis.
+    async fn ask(&self, connection: Http2Connection, path: &str) -> Result<Bytes, String> {
+        let request = http::Request::post(format!("http://{}{path}", self.address))
+            .body(full_body(Bytes::from_static(b"body")))
+            .unwrap();
+        let response = tokio::time::timeout(PATIENCE, connection.shared(4).send(request))
+            .await
+            .unwrap()
+            .map_err(|error| error.to_string())?;
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn end(self) {
+        drop(self.stop);
+        tokio::time::timeout(PATIENCE, self.served)
+            .await
+            .expect("the server stops in time")
+            .unwrap()
+            .expect("the server stops without an error");
+    }
+}
+
+/// Wszystko, co serwer odpowie na surowe `bytes`, aż zamknie połączenie.
+async fn raw(address: SocketAddr, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(PATIENCE, async {
+        // Serwer mógł już zamknąć: wtedy odpowiedzi nie ma, a o to pyta test.
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.read_to_end(&mut answer).await;
+    })
+    .await
+    .expect("the server closes the connection");
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_http_service_gets_every_request_and_there_is_no_probe() {
+    let serving = Serving::start(LIMITS).await;
+    for path in [
+        "/xboards.echo.v1.Echo/Say",
+        "/",
+        "/grpc.health.v1.Health/Check",
+    ] {
+        let connection = serving.connect().await;
+        let body = serving.ask(connection, path).await.unwrap();
+        assert_eq!(body, format!("POST {path}").as_bytes(), "{path}");
+    }
+    serving.end().await;
+}
+
+/// Połączenie ponad granicę serwer zamyka od razu, a miejsce wraca z końcem innego.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_over_the_limit_is_closed_and_a_place_comes_back() {
+    let serving = Serving::start(Limits {
+        connections: 2,
+        ..LIMITS
+    })
+    .await;
+    // Ciche połączenia zajmują miejsca tak samo jak te z żądaniami.
+    let silent = TcpStream::connect(serving.address).await.unwrap();
+    let mut held = TcpStream::connect(serving.address).await.unwrap();
+    held.write_all(b"PRI * HT").await.unwrap();
+    assert_eq!(raw(serving.address, b"").await, b"");
+
+    drop(silent);
+    let answer = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let uri = format!("http://{}", serving.address).parse().unwrap();
+            if let Ok(connection) = Http2Connection::connect_plaintext(uri).await
+                && let Ok(body) = serving.ask(connection, "/").await
+            {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a place comes back");
+    assert_eq!(answer, b"POST /".as_slice());
+    drop(held);
+    serving.end().await;
+}
+
+/// HTTP/1.1, śmieci i cisza: odmowa przy pierwszym innym bajcie, a cisza po terminie wstępu.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_http2_gets_in_and_a_silent_connection_ends() {
+    let serving = Serving::start(LIMITS).await;
+    for start in [
+        &b"POST / HTTP/1.1\r\nhost: a\r\n\r\n"[..],
+        b"PRI * HTTP/1.1\r\n",
+        b"\x16\x03\x01",
+    ] {
+        let answer = raw(serving.address, start).await;
+        assert!(
+            answer.is_empty() || answer.starts_with(b"HTTP/1.1 505 "),
+            "{answer:?}"
+        );
+    }
+    let mut http1 = TcpStream::connect(serving.address).await.unwrap();
+    http1.write_all(b"G").await.unwrap();
+    let mut answer = [0; 12];
+    tokio::time::timeout(PATIENCE, http1.read_exact(&mut answer))
         .await
-        .expect("the server stops in time")
+        .expect("the refusal does not wait for the whole request")
+        .unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 505");
+    serving.end().await;
+
+    let hasty = Serving::start(Limits {
+        preface: Duration::from_millis(100),
+        ..LIMITS
+    })
+    .await;
+    assert_eq!(raw(hasty.address, b"").await, b"");
+    assert_eq!(raw(hasty.address, b"PRI * HTTP/2.0\r\n").await, b"");
+    hasty.end().await;
+}
+
+/// Wstęp HTTP/2 w kawałkach to dalej HTTP/2: serwer odpowiada swoimi ustawieniami (ramka 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preface_in_pieces_gets_in() {
+    let serving = Serving::start(LIMITS).await;
+    let mut stream = TcpStream::connect(serving.address).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    for piece in [&b"PRI * HT"[..], b"TP/2.0\r\n\r\nSM", b"\r\n\r\n"] {
+        stream.write_all(piece).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    stream
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut settings = [0; 9];
+    tokio::time::timeout(PATIENCE, stream.read_exact(&mut settings))
+        .await
         .unwrap()
-        .expect("the server stops without an error");
+        .unwrap();
+    assert_eq!(settings[3], 4, "{settings:?}");
+    drop(stream);
+    serving.end().await;
+}
+
+/// Połączenie bez żądań serwer zamyka po czasie bezczynności.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_connection_ends() {
+    let serving = Serving::start(Limits {
+        idle: Duration::from_millis(200),
+        ..LIMITS
+    })
+    .await;
+    let mut start = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    start.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    let answer = raw(serving.address, &start).await;
+    assert!(!answer.is_empty());
+    serving.end().await;
+}
+
+/// Ciche połączenie nie wstrzymuje zamykania.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_connection_does_not_hold_the_end() {
+    let serving = Serving::start(LIMITS).await;
+    let silent = TcpStream::connect(serving.address).await.unwrap();
+    let connection = serving.connect().await;
+    serving.ask(connection, "/").await.unwrap();
+    serving.end().await;
+    drop(silent);
 }
 
 /// Serwer na gnieździe, które związał ktoś inny (nadzorca w komórce): obsługuje na nim, a koperta
@@ -139,114 +296,12 @@ async fn a_server_serves_on_a_listener_bound_by_another() {
     .unwrap();
     let server = Server::on(listener, &envelope).unwrap();
     assert_eq!(server.local_addr(), address);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(
-        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
-            let _ = stopped.await;
-        }),
-    );
-
-    let request = http::Request::post(format!("http://{address}/xboards.echo.v1.Echo/Say"))
-        .body(full_body(Bytes::from_static(b"body")))
-        .unwrap();
-    let response = tokio::time::timeout(PATIENCE, HttpClient::plaintext().send(request))
+    let serving = Serving::on(server, LIMITS);
+    let connection = serving.connect().await;
+    let body = serving
+        .ask(connection, "/xboards.echo.v1.Echo/Say")
         .await
-        .unwrap()
         .unwrap();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, "POST /xboards.echo.v1.Echo/Say".as_bytes());
-
-    drop(stop);
-    tokio::time::timeout(PATIENCE, served)
-        .await
-        .expect("the server stops in time")
-        .unwrap()
-        .expect("the server stops without an error");
-}
-
-/// Sonda serwera z gotowością (strażnik): `NOT_SERVING` przed gotowością i po jej utracie,
-/// `SERVING` w gotowości, a od zamykania `NOT_SERVING` bez względu na gotowość (N5 przeglądu S3).
-#[tokio::test(flavor = "multi_thread")]
-async fn the_probe_of_a_server_follows_its_readiness_until_it_stops() {
-    let envelope = ServerEnvelope::read(&Variables::from_pairs([
-        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
-        // Sprawdzenia po początku zamykania mieszczą się w czasie ogłoszenia, zanim serwer
-        // przestanie przyjmować połączenia.
-        ("KOREA_SERVER_SHUTDOWN_NOTICE", "5s"),
-    ]))
-    .unwrap();
-    let (ready, readiness) = tokio::sync::watch::channel(false);
-    let server = Server::bind(&envelope).await.unwrap().ready_when(readiness);
-    let uri: http::Uri = format!("http://{}", server.local_addr()).parse().unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(
-        server.serve_http(Mirror, &["aura.test.v1.Test"], async move {
-            let _ = stopped.await;
-        }),
-    );
-    let client = connectrpc_health::HealthClient::new(
-        HttpClient::plaintext(),
-        ClientConfig::new(uri).with_protocol(Protocol::Connect),
-    );
-    let check = |service: &'static str| {
-        let client = &client;
-        async move {
-            tokio::time::timeout(
-                PATIENCE,
-                client.check(HealthCheckRequest {
-                    service: service.to_owned(),
-                }),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .into_owned()
-            .status
-            .to_i32()
-        }
-    };
-    let (serving, not_serving) = (
-        ServingStatus::SERVING as i32,
-        ServingStatus::NOT_SERVING as i32,
-    );
-    // Zmiana gotowości dociera do sondy przez zadanie w tle: czekamy na nią, nie na czas.
-    let until = |service: &'static str, want: i32| {
-        let check = &check;
-        async move {
-            tokio::time::timeout(PATIENCE, async {
-                while check(service).await != want {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the probe follows the readiness in time");
-        }
-    };
-    for service in ["", "aura.test.v1.Test"] {
-        assert_eq!(check(service).await, not_serving, "{service:?}");
-    }
-    ready.send_replace(true);
-    until("", serving).await;
-    until("aura.test.v1.Test", serving).await;
-    ready.send_replace(false);
-    until("", not_serving).await;
-    ready.send_replace(true);
-    until("", serving).await;
-
-    drop(stop);
-    until("", not_serving).await;
-    // Od zamykania serwer już nie słucha gotowości: zwolnił jej odbiornik, więc żadna zmiana nie
-    // wróci do sondy (L2 przeglądu kodu S4).
-    tokio::time::timeout(PATIENCE, ready.closed())
-        .await
-        .expect("the server lets go of the readiness when it stops");
-    ready.send_replace(true);
-    for service in ["", "aura.test.v1.Test"] {
-        assert_eq!(check(service).await, not_serving, "{service:?}");
-    }
-    tokio::time::timeout(PATIENCE, served)
-        .await
-        .expect("the server stops in time")
-        .unwrap()
-        .expect("the server stops without an error");
+    serving.end().await;
 }

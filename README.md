@@ -15,12 +15,22 @@ Biblioteki usług Rust w workspace mirrorboards.
 
 `korea::server::run` uruchamia proces z typowanymi usługami (`connectrpc::Router`): gRPC,
 gRPC-Web i Connect z jednej obsługi. `korea::server::run_http` uruchamia proces z jednym
-serwisem HTTP (`tower_service::Service`), który sam czyta żądania, np. strażnika: dostaje każde
-żądanie poza sondą zdrowia. Oba mają tę samą kopertę, dziennik, sygnały, sondę
-`grpc.health.v1.Health` i zamykanie w krokach. Korea składa obsługę w jeden router (axum tylko
-jako warstwa składania) i podaje go pętli połączeń connectrpc (`connectrpc::axum::serve`).
-Sonda `run_http` idzie za gotowością serwisu (`watch::Receiver<bool>`, `Server::ready_when`):
-`SERVING` tylko w gotowości, od zamykania zawsze `NOT_SERVING`.
+serwisem HTTP (`tower_service::Service`), który sam czyta żądania, np. strażnika. Oba mają tę samą
+kopertę, dziennik, sygnały i zamykanie w krokach.
+
+`run` składa obsługę w jeden router (axum tylko jako warstwa składania), ma sondę
+`grpc.health.v1.Health` i podaje router pętli połączeń connectrpc (`connectrpc::axum::serve`).
+
+`run_http` stoi na porcie, do którego łączą się obcy: serwis dostaje każde żądanie, sondy tam nie ma,
+a serwer trzyma granice `korea::server::Limits`:
+
+- liczba połączeń; ponad nią serwer zamyka nowe od razu,
+- liczba strumieni i okna HTTP/2, lista nagłówków, bufory gniazda w jądrze,
+- samo HTTP/2: inny początek niż wstęp HTTP/2 dostaje `505` i koniec, bez czytania reszty,
+- termin wstępu i czas bezczynności, po którym połączenie się kończy.
+
+O połączeniach zamkniętych przez granice mówi dziennik, najwyżej raz na 10 sekund dla obcych.
+Połączenia przyjmuje własna pętla korei, a każde prowadzi `connectrpc::server::serve_connection`.
 
 Unarna odpowiedź Connect ma dokładny `Content-Length`, inaczej strażnik odmawia (FW-294): bez
 długości strażnik nie zna rozmiaru wiadomości, zanim ją przekaże. connectrpc trzyma ciało takiej

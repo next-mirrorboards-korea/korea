@@ -3,15 +3,18 @@
 //! Serwer odpowiada przez gRPC, gRPC-Web i Connect z jednej obsługi wywołania (FW-62):
 //! `connectrpc` rozpoznaje protokół na tej samej trasie. Obsługą są typowane usługi
 //! ([`Server::serve`], [`run`]) albo jeden serwis HTTP, który sam czyta żądania, np. strażnik
-//! ([`Server::serve_http`], [`run_http`]). Każdy serwer ma sondę zdrowia
-//! `grpc.health.v1.Health` (FW-72), a strumienie bez końca trzyma przy życiu keepalive HTTP/2.
-//! Sonda mówi `SERVING`, dopóki serwer się nie zamyka; serwer z gotowością ([`Server::ready_when`],
-//! np. strażnik, który obsługuje dopiero po sekretach) mówi `SERVING` tylko wtedy, gdy jest gotowy.
-//! Oba rodzaje obsługi korea składa w jeden router i podaje pętli połączeń connectrpc
-//! (`connectrpc::axum::serve`): ten sam sterownik połączeń, keepalive i łagodne zamknięcie.
+//! ([`Server::serve_http`], [`run_http`]). Strumienie bez końca trzyma przy życiu keepalive HTTP/2.
+//!
+//! Typowane usługi mają sondę zdrowia `grpc.health.v1.Health` (FW-72): mówi `SERVING`, dopóki serwer
+//! się nie zamyka, a połączenia prowadzi pętla connectrpc (`connectrpc::axum::serve`).
+//!
+//! Serwis HTTP stoi na porcie, do którego łączą się obcy, więc serwer trzyma go w granicach
+//! [`Limits`]: liczy połączenia, ogłasza małe okna i przyjmuje samo HTTP/2 od pierwszego bajtu.
+//! Sondy na tym porcie nie ma: każde żądanie dostaje serwis. Połączenia przyjmuje własna pętla,
+//! a każde prowadzi `connectrpc::server::serve_connection`.
 //!
 //! Zamknięcie idzie w czterech krokach:
-//! 1. sonda przechodzi na `NOT_SERVING`, a jej strumienie `Watch` to pokazują;
+//! 1. sonda, jeśli jest, przechodzi na `NOT_SERVING`, a jej strumienie `Watch` to pokazują;
 //! 2. przez `shutdown_notice` serwer dalej przyjmuje wywołania, żeby równoważący ruch zdążył
 //!    zauważyć zmianę;
 //! 3. [`Stopping`] się spełnia: usługi kończą swoje strumienie bez końca czystym statusem,
@@ -28,20 +31,22 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use std::convert::Infallible;
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use connectrpc::server::ConnectionConfig;
+use connectrpc::server::{ConnectionConfig, ConnectionInfo};
 use connectrpc::{ConnectError, Router};
 use connectrpc_health::{Checker, HealthExt, HealthService, StaticChecker, Status, StatusStream};
 use futures::StreamExt;
 use http::{HeaderValue, StatusCode, header};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
@@ -73,6 +78,43 @@ pub struct ServerEnvelope {
     pub max_streams: NonZeroU32,
 }
 
+/// Granice portu, do którego łączą się obcy ([`Server::serve_http`]). Największa pamięć, którą
+/// zajmą połączenia, zanim serwis cokolwiek przeczyta, to suma z tych pól razy
+/// [`connections`](Limits::connections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Najwięcej otwartych połączeń; następne serwer zamyka od razu, żeby łączący się dostał błąd,
+    /// a nie ciszę.
+    pub connections: usize,
+    /// Najwięcej równoczesnych strumieni (wywołań) na jedno połączenie.
+    pub streams: NonZeroU32,
+    /// Najwięcej nieprzeczytanych bajtów ciała jednego strumienia (okno strumienia HTTP/2).
+    pub stream_window: u32,
+    /// Najwięcej nieprzeczytanych bajtów ciał jednego połączenia (okno połączenia HTTP/2).
+    pub connection_window: u32,
+    /// Najwięcej bajtów nagłówków jednego żądania po rozpakowaniu.
+    pub header_list: u32,
+    /// Bufor jądra na odbiór i osobno na wysyłkę jednego połączenia. Linux liczy podwójną wartość.
+    pub socket_buffer: usize,
+    /// Najdłuższe czekanie na wstęp HTTP/2 od otwarcia połączenia.
+    pub preface: Duration,
+    /// Po takim czasie bez żadnego żądania w toku serwer łagodnie zamyka połączenie.
+    pub idle: Duration,
+}
+
+/// Wstęp połączenia HTTP/2 (RFC 9113, 3.4).
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Odpowiedź na początek, który nie jest wstępem HTTP/2: krótka i czytelna dla klienta HTTP/1.1.
+const NOT_HTTP2: &[u8] =
+    b"HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+/// Przerwa po błędzie `accept` (np. brak deskryptorów), zanim serwer spróbuje znowu.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Najczęściej, jak często dziennik mówi o połączeniach zamkniętych przez granice.
+const REFUSALS_LOGGED: Duration = Duration::from_secs(10);
+
 /// Sygnał zamykania dla usług: spełnia się, gdy serwer zaczyna kończyć wywołania.
 #[derive(Debug, Clone, Default)]
 pub struct Stopping {
@@ -100,7 +142,6 @@ pub struct Server {
     notice: Duration,
     grace: Duration,
     stopping: Stopping,
-    ready: Option<watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -169,17 +210,7 @@ impl Server {
             notice: envelope.shutdown_notice.get(),
             grace: envelope.shutdown_grace,
             stopping: Stopping::default(),
-            ready: None,
         })
-    }
-
-    /// Serwer, którego sonda zdrowia mówi `SERVING` tylko wtedy, gdy `ready` ma `true`, a poza
-    /// tym `NOT_SERVING` (dla całego procesu i każdej usługi). Od zamykania sonda mówi
-    /// `NOT_SERVING` bez względu na `ready`; gotowość, której nadawca zniknął, zostaje przy
-    /// ostatniej wartości.
-    pub fn ready_when(mut self, ready: watch::Receiver<bool>) -> Self {
-        self.ready = Some(ready);
-        self
     }
 
     /// Adres, na którym serwer naprawdę słucha (przy porcie 0 przydzielony przez system).
@@ -209,16 +240,33 @@ impl Server {
         let app = axum::Router::new()
             .fallback_service(service)
             .layer(axum::middleware::map_response(exact_length));
-        self.serve_app(app, statuses, shutdown).await
+        let serving = connectrpc::axum::serve(self.listener, app)
+            .with_connection_config(
+                ConnectionConfig::new()
+                    .with_http2_keepalive_interval(self.keepalive)
+                    .with_max_concurrent_streams(self.max_streams.get()),
+            )
+            .with_graceful_shutdown(self.stopping.token.clone().cancelled_owned());
+        let serving = std::future::IntoFuture::into_future(serving);
+        let serving = async { serving.await.map_err(serve_error) };
+        let closing = Closing {
+            notice: self.notice,
+            grace: self.grace,
+            stopping: self.stopping,
+        };
+        closing
+            .close(serving, shutdown, || statuses.shutdown())
+            .await
     }
 
-    /// Obsługuje każde żądanie przez `service`, poza sondą zdrowia, aż `shutdown` się spełni,
+    /// Obsługuje każde żądanie przez `service` w granicach `limits`, aż `shutdown` się spełni,
     /// i zamyka się tak jak [`Server::serve`]. `service` sam czyta żądanie i odpowiada w jego
-    /// protokole; ciało żądania ma typ, który daje mu serwer. `services` to nazwy dla sondy.
+    /// protokole; ciało żądania ma typ, który daje mu serwer. Limit strumieni bierze z `limits`,
+    /// nie z koperty.
     pub async fn serve_http<S>(
         self,
         service: S,
-        services: &[&str],
+        limits: Limits,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError>
     where
@@ -230,19 +278,18 @@ impl Server {
         S::Response: IntoResponse,
         S::Future: Send + 'static,
     {
-        let (statuses, health) = self.health(Router::new(), services);
-        let methods: Vec<String> = health
-            .methods()
-            .map(|method| format!("/{method}"))
-            .collect();
-        let health = health.into_axum_service();
-        let app = methods
-            .iter()
-            .fold(axum::Router::new(), |app, path| {
-                app.route_service(path, health.clone())
-            })
-            .fallback_service(service);
-        self.serve_app(app, statuses, shutdown).await
+        let app = axum::Router::new().fallback_service(service);
+        let token = self.stopping.token.clone();
+        let serving = async {
+            accept(self.listener, app, limits, self.keepalive, token).await;
+            Ok(())
+        };
+        let closing = Closing {
+            notice: self.notice,
+            grace: self.grace,
+            stopping: self.stopping,
+        };
+        closing.close(serving, shutdown, || ()).await
     }
 
     /// Sonda zdrowia dla `services`, zarejestrowana w `router` z jej limitami żądań.
@@ -258,75 +305,166 @@ impl Server {
         );
         (statuses, router)
     }
+}
 
-    /// Obsługuje `app` w pętli połączeń connectrpc i zamyka się w krokach z opisu modułu.
-    async fn serve_app(
+/// Zamykanie serwera w krokach z opisu modułu.
+struct Closing {
+    notice: Duration,
+    grace: Duration,
+    stopping: Stopping,
+}
+
+impl Closing {
+    /// Prowadzi `serving`, aż `shutdown` się spełni, i zamyka je: `announce` ogłasza koniec, a po
+    /// `notice` obsługa ma `grace` na trwające wywołania.
+    async fn close(
         self,
-        app: axum::Router,
-        statuses: Arc<StaticChecker>,
-        shutdown: impl Future<Output = ()> + Send + 'static,
+        serving: impl Future<Output = Result<(), ServerError>>,
+        shutdown: impl Future<Output = ()>,
+        announce: impl FnOnce(),
     ) -> Result<(), ServerError> {
-        // Gotowość przed pierwszym połączeniem: sonda nie mówi `SERVING`, zanim serwer jest gotowy.
-        let following = self.ready.map(|mut ready| {
-            ready_status(&statuses, *ready.borrow_and_update());
-            let statuses = Arc::clone(&statuses);
-            async move {
-                while ready.changed().await.is_ok() {
-                    ready_status(&statuses, *ready.borrow_and_update());
-                }
-                std::future::pending::<Infallible>().await
-            }
-        });
-        let token = self.stopping.token.clone();
-        let serving = connectrpc::axum::serve(self.listener, app)
-            .with_connection_config(
-                ConnectionConfig::new()
-                    .with_http2_keepalive_interval(self.keepalive)
-                    .with_max_concurrent_streams(self.max_streams.get()),
-            )
-            .with_graceful_shutdown(token.clone().cancelled_owned());
-        let serving = std::future::IntoFuture::into_future(serving);
         tokio::pin!(serving);
-
-        let notice = self.notice;
-        let announced = async move {
-            // Gotowość zmienia sondę tylko do zamykania.
-            match following {
-                Some(following) => tokio::select! {
-                    () = shutdown => {}
-                    never = following => match never {},
-                },
-                None => shutdown.await,
-            }
+        let announced = async {
+            shutdown.await;
             tracing::info!("not serving; stopping after the notice");
-            statuses.shutdown();
-            tokio::time::sleep(notice).await;
+            announce();
+            tokio::time::sleep(self.notice).await;
             tracing::info!("stopping; draining calls");
-            token.cancel();
+            self.stopping.token.cancel();
         };
         tokio::select! {
-            served = &mut serving => return served.map_err(serve_error),
+            served = &mut serving => return served,
             () = announced => {}
         }
-
         match tokio::time::timeout(self.grace, serving).await {
-            Ok(served) => served.map_err(serve_error),
+            Ok(served) => served,
             Err(_) => Err(ServerError::DrainTimeout { grace: self.grace }),
         }
     }
 }
 
-/// Stan sondy dla całego procesu i każdej usługi z gotowości `ready`.
-fn ready_status(statuses: &StaticChecker, ready: bool) {
-    let status = if ready {
-        Status::Serving
-    } else {
-        Status::NotServing
-    };
-    for service in statuses.services() {
-        statuses
-            .set_status(&service, status)
-            .expect("the service is registered");
+/// Przyjmuje połączenia z `listener` w granicach `limits` i każde prowadzi przez `app`, aż `stop`;
+/// potem nie przyjmuje nowych i czeka, aż trwające się skończą. Porzucona kończy je wszystkie.
+async fn accept(
+    listener: TcpListener,
+    app: axum::Router,
+    limits: Limits,
+    keepalive: Duration,
+    stop: CancellationToken,
+) {
+    let config = ConnectionConfig::new()
+        .with_http2_adaptive_window(false)
+        .with_http2_initial_stream_window_size(limits.stream_window)
+        .with_http2_initial_connection_window_size(limits.connection_window)
+        .with_http2_max_header_list_size(limits.header_list)
+        .with_http2_keepalive_interval(keepalive)
+        .with_max_concurrent_streams(limits.streams.get())
+        .with_header_read_timeout(limits.preface)
+        .with_max_connection_idle(limits.idle);
+    let places = Arc::new(Semaphore::new(limits.connections));
+    let refusals = Arc::new(Refusals::default());
+    let mut connections = JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            Some(ended) = connections.join_next() => {
+                if let Err(error) = ended {
+                    tracing::error!(%error, "a connection stopped");
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "took no connection");
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
+        };
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            refusals.log("every place for a connection is taken");
+            continue;
+        };
+        if let Err(error) = bounded(&stream, limits.socket_buffer) {
+            tracing::warn!(%error, "the buffers of a connection");
+            continue;
+        }
+        let (app, config, stop) = (app.clone(), config.clone(), stop.clone());
+        let refusals = Arc::clone(&refusals);
+        connections.spawn(async move {
+            let _place = place;
+            let mut stream = stream;
+            let opened = tokio::select! {
+                opened = tokio::time::timeout(limits.preface, speaks_http2(&stream)) => opened,
+                () = stop.cancelled() => return,
+            };
+            match opened {
+                Ok(Ok(true)) => {
+                    connectrpc::server::serve_connection(
+                        stream,
+                        ConnectionInfo::new().with_peer_addr(peer),
+                        app,
+                        config,
+                        stop.cancelled_owned(),
+                    )
+                    .await;
+                }
+                Ok(Ok(false)) => {
+                    refusals.log("a connection does not speak HTTP/2");
+                    let _ = tokio::time::timeout(ACCEPT_PAUSE, stream.write_all(NOT_HTTP2)).await;
+                }
+                Ok(Err(error)) => tracing::debug!(%error, "a connection ended before its preface"),
+                Err(_) => refusals.log("a connection sent no HTTP/2 preface in time"),
+            }
+        });
+    }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
+}
+
+/// Bufory jądra połączenia `stream` po `bytes` i wysyłka bez zwłoki.
+fn bounded(stream: &TcpStream, bytes: usize) -> std::io::Result<()> {
+    rustix::net::sockopt::set_socket_recv_buffer_size(stream, bytes)?;
+    rustix::net::sockopt::set_socket_send_buffer_size(stream, bytes)?;
+    stream.set_nodelay(true)
+}
+
+/// Czy `stream` zaczyna się całym wstępem HTTP/2; `false` przy pierwszym innym bajcie i przy końcu
+/// strumienia. Niczego nie zabiera ze strumienia.
+async fn speaks_http2(stream: &TcpStream) -> std::io::Result<bool> {
+    let mut start = [0; PREFACE.len()];
+    loop {
+        let read = stream.peek(&mut start).await?;
+        if read == 0 || start[..read] != PREFACE[..read] {
+            return Ok(false);
+        }
+        if read == PREFACE.len() {
+            return Ok(true);
+        }
+        // Część wstępu zostaje w gnieździe, więc jest ono dalej gotowe do odczytu.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Zamknięte przez granice połączenia w dzienniku: pierwsze od razu, dalsze najwyżej raz na
+/// [`REFUSALS_LOGGED`], żeby obcy nie zapełnił dziennika.
+#[derive(Default)]
+struct Refusals(Mutex<Option<(Instant, u64)>>);
+
+impl Refusals {
+    fn log(&self, reason: &'static str) {
+        let mut last = self.0.lock().expect("the lock of refusals is not poisoned");
+        match &mut *last {
+            Some((logged, quiet)) if logged.elapsed() < REFUSALS_LOGGED => *quiet += 1,
+            other => {
+                let quiet = other.map_or(0, |(_, quiet)| quiet);
+                *other = Some((Instant::now(), 0));
+                tracing::warn!(quiet, "closed a connection: {reason}");
+            }
+        }
     }
 }
 
@@ -404,26 +542,20 @@ pub async fn run(
     .await
 }
 
-/// Proces serwera z jednym serwisem HTTP ([`Server::serve_http`]), np. strażnika: ta sama
-/// koperta, dziennik, sygnały i sonda co [`run`], a sonda mówi `SERVING` tylko przy gotowości
-/// `ready` ([`Server::ready_when`]). `service` dostaje sygnał zamykania; `names` to nazwy dla
-/// sondy.
+/// Proces serwera z jednym serwisem HTTP ([`Server::serve_http`]) w granicach `limits`, np.
+/// strażnika: ta sama koperta, dziennik i sygnały co [`run`]. `service` dostaje sygnał zamykania.
 pub async fn run_http<S>(
     service: impl FnOnce(Stopping) -> S,
-    ready: watch::Receiver<bool>,
-    names: &[&str],
+    limits: Limits,
 ) -> Result<(), ServerError>
 where
     S: Service<http::Request<axum::body::Body>, Error = Infallible> + Clone + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Future: Send + 'static,
 {
-    run_with(names, |server, shutdown| async move {
+    run_with(&[], |server, shutdown| async move {
         let service = service(server.stopping());
-        server
-            .ready_when(ready)
-            .serve_http(service, names, shutdown)
-            .await
+        server.serve_http(service, limits, shutdown).await
     })
     .await
 }
