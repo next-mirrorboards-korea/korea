@@ -105,13 +105,20 @@ impl Graph {
         self.files.iter().map(String::as_str).collect()
     }
 
-    /// Generuje kod `connectrpc` i `buffa` dla `files` ze zbioru.
+    /// Generuje kod `connectrpc` i `buffa` dla `files` ze zbioru do `OUT_DIR`.
     pub fn generate(&self, files: &[&str]) -> Result<(), BuildError> {
+        self.generate_in(files, &out_dir()?)
+    }
+
+    /// Jak [`Graph::generate`], ale do katalogu `dir`: wywołujący, który składa kod z kilku
+    /// przebiegów, trzyma każdy osobno.
+    pub fn generate_in(&self, files: &[&str], dir: &Path) -> Result<(), BuildError> {
         connectrpc_build::Config::new()
             .descriptor_set(&self.descriptors)
             .files(files)
             .generate_json(JSON)
             .include_file(INCLUDE_FILE)
+            .out_dir(dir)
             .emit_rerun_directives(false)
             .compile()
             .map_err(|error| BuildError(format!("code generation failed: {error:#}")))
@@ -121,12 +128,18 @@ impl Graph {
     /// ([`VIEWS`], [`JSON`]), z którymi [`Graph::generate`] generuje je obok usług, do tego
     /// samego pliku dołączanego.
     pub fn generate_messages(&self, files: &[&str]) -> Result<(), BuildError> {
+        self.generate_messages_in(files, &out_dir()?)
+    }
+
+    /// Jak [`Graph::generate_messages`], ale do katalogu `dir`.
+    pub fn generate_messages_in(&self, files: &[&str], dir: &Path) -> Result<(), BuildError> {
         buffa_build::Config::new()
             .descriptor_set(&self.descriptors)
             .files(files)
             .generate_views(VIEWS)
             .generate_json(JSON)
             .include_file(INCLUDE_FILE)
+            .out_dir(dir)
             .compile()
             .map_err(|error| BuildError(format!("code generation failed: {error}")))
     }
@@ -290,6 +303,11 @@ fn workspace_root(start: &Path) -> Result<PathBuf, BuildError> {
                 start.display()
             ))
         })
+}
+
+/// Katalog wyjścia `build.rs`.
+fn out_dir() -> Result<PathBuf, BuildError> {
+    env("OUT_DIR").map(PathBuf::from)
 }
 
 fn env(name: &str) -> Result<String, BuildError> {
