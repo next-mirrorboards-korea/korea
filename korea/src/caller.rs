@@ -1,7 +1,7 @@
 //! Dzwoniący z nagłówków `Aura-Caller-*` (FW-184).
 //!
 //! Strażnik sprawdza dzwoniącego (podpis wywołania i delegację, FW-181), usuwa każdy nagłówek
-//! `Aura-Caller-*`, który przysłał klient, i dopisuje cztery swoje:
+//! `Aura-*`, który przysłał klient, i dopisuje pięć swoich:
 //!
 //! - `Aura-Caller-Identity`: pełna nazwa tożsamości, np. `mania/ala`;
 //! - `Aura-Caller-Number`: numer tożsamości na łańcuchu Mirrorboards, dziesiętnie, od 1, np. `42`;
@@ -9,13 +9,16 @@
 //! - `Aura-Caller-Namespace`: nazwa jej przestrzeni, czyli tożsamości najwyższego poziomu,
 //!   np. `mania`;
 //! - `Aura-Caller-Delegation`: rodzaj delegacji: `CLIENT` (klucz urządzenia) albo `SERVICE` (klucz
-//!   działającej usługi).
+//!   działającej usługi);
+//! - `Aura-Catalog-Version`: wersja wpisu katalogu, w której strażnik sprawdził wywołanie,
+//!   dziesiętnie, od 1, np. `3`; innej strażnik nie przepuszcza, więc usługa nie ma jej skąd brać
+//!   indziej.
 //!
 //! Nagłówkom wierzy się tylko z tokenem strażnika (`Aura-Guard-Token`, [`GuardToken`]): wspólnym
 //! sekretem strażnika i usługi za nim. Strażnik losuje go przy każdym starcie i zapisuje
 //! ([`GuardToken::write`]) do pliku z koperty `korea_caller` (`KOREA_CALLER_GUARD_TOKEN_FILE`),
 //! a usługa czyta go z tego pliku ([`GuardTokenFile`]). Ktoś, kto dojdzie do usługi z pominięciem
-//! strażnika, nie zna tokenu, więc jego nagłówki `Aura-Caller-*` nie przejdą. Strażnik usuwa też
+//! strażnika, nie zna tokenu, więc jego nagłówki nie przejdą. Strażnik usuwa też
 //! token przysłany przez klienta, jak każdy nagłówek `Aura-*`. Token nigdy nie leży
 //! w zmiennej środowiska: tę dziedziczy każdy proces potomny i widać ją w `/proc`.
 //!
@@ -42,12 +45,15 @@ pub const NUMBER_HEADER: &str = "aura-caller-number";
 pub const NAMESPACE_HEADER: &str = "aura-caller-namespace";
 /// Nagłówek z rodzajem delegacji dzwoniącego.
 pub const DELEGATION_HEADER: &str = "aura-caller-delegation";
+/// Nagłówek z wersją katalogu, w której strażnik sprawdził wywołanie.
+pub const CATALOG_VERSION_HEADER: &str = "aura-catalog-version";
 /// Wszystkie nagłówki dzwoniącego, w kolejności odczytu po tokenie.
-pub const HEADERS: [&str; 4] = [
+pub const HEADERS: [&str; 5] = [
     IDENTITY_HEADER,
     NUMBER_HEADER,
     NAMESPACE_HEADER,
     DELEGATION_HEADER,
+    CATALOG_VERSION_HEADER,
 ];
 /// Nagłówek z tokenem strażnika.
 pub const TOKEN_HEADER: &str = "aura-guard-token";
@@ -291,23 +297,33 @@ pub struct Caller {
     number: NonZeroU64,
     namespace_length: usize,
     delegation: Delegation,
+    catalog_version: NonZeroU64,
 }
 
 impl Caller {
-    /// Dzwoniący o pełnej nazwie `identity` i numerze `number`, od 1; przestrzeń to pierwsza część
-    /// nazwy.
-    pub fn new(identity: &str, number: u64, delegation: Delegation) -> Result<Self, CallerError> {
+    /// Dzwoniący o pełnej nazwie `identity` i numerze `number`, od 1, sprawdzony w wersji katalogu
+    /// `catalog_version`, od 1; przestrzeń to pierwsza część nazwy.
+    pub fn new(
+        identity: &str,
+        number: u64,
+        delegation: Delegation,
+        catalog_version: u64,
+    ) -> Result<Self, CallerError> {
         let namespace = namespace(identity).ok_or(CallerError::Invalid {
             header: IDENTITY_HEADER,
         })?;
         let number = NonZeroU64::new(number).ok_or(CallerError::Invalid {
             header: NUMBER_HEADER,
         })?;
+        let catalog_version = NonZeroU64::new(catalog_version).ok_or(CallerError::Invalid {
+            header: CATALOG_VERSION_HEADER,
+        })?;
         Ok(Self {
             identity: identity.to_owned(),
             number,
             namespace_length: namespace.len(),
             delegation,
+            catalog_version,
         })
     }
 
@@ -329,6 +345,7 @@ impl Caller {
         let number = single(headers, NUMBER_HEADER)?;
         let namespace_value = single(headers, NAMESPACE_HEADER)?;
         let delegation = single(headers, DELEGATION_HEADER)?;
+        let catalog_version = single(headers, CATALOG_VERSION_HEADER)?;
 
         let caller = Self::new(
             identity,
@@ -337,6 +354,9 @@ impl Caller {
             })?,
             Delegation::parse(delegation).ok_or(CallerError::Invalid {
                 header: DELEGATION_HEADER,
+            })?,
+            decimal(catalog_version).ok_or(CallerError::Invalid {
+                header: CATALOG_VERSION_HEADER,
             })?,
         )?;
 
@@ -369,18 +389,26 @@ impl Caller {
         self.delegation
     }
 
-    /// Zapisuje cztery nagłówki dzwoniącego i token strażnika `token` w miejsce nagłówków o tych
+    /// Wersja wpisu katalogu, w której strażnik sprawdził wywołanie, od 1: jedyna, którą usługa
+    /// obsługuje.
+    pub fn catalog_version(&self) -> u64 {
+        self.catalog_version.get()
+    }
+
+    /// Zapisuje pięć nagłówków dzwoniącego i token strażnika `token` w miejsce nagłówków o tych
     /// nazwach.
     pub fn write(&self, headers: &mut HeaderMap, token: &GuardToken) {
         let value = HeaderValue::from_str(&token.0).expect("a guard token is a header value");
         headers.insert(HeaderName::from_static(TOKEN_HEADER), value);
 
         let number = self.number.to_string();
+        let catalog_version = self.catalog_version.to_string();
         for (name, value) in [
             (IDENTITY_HEADER, self.identity()),
             (NUMBER_HEADER, &number),
             (NAMESPACE_HEADER, self.namespace()),
             (DELEGATION_HEADER, self.delegation.as_str()),
+            (CATALOG_VERSION_HEADER, &catalog_version),
         ] {
             // Wartości mają postać nazwy, liczby albo rodzaju, więc są poprawnym nagłówkiem.
             let value = HeaderValue::from_str(value).expect("a caller value is a header value");

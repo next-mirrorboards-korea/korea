@@ -53,17 +53,19 @@ fn complete(identity: &str, namespace: &str) -> HeaderMap {
         ("aura-caller-number", "42"),
         ("aura-caller-namespace", namespace),
         ("aura-caller-delegation", "CLIENT"),
+        ("aura-catalog-version", "3"),
         ("aura-guard-token", TOKEN),
     ])
 }
 
 #[test]
-fn a_caller_reads_its_four_headers() {
+fn a_caller_reads_its_five_headers() {
     let caller = Caller::from_headers(&complete("mania/ala", "mania"), &token()).unwrap();
     assert_eq!(caller.identity(), "mania/ala");
     assert_eq!(caller.number(), 42);
     assert_eq!(caller.namespace(), "mania");
     assert_eq!(caller.delegation(), Delegation::Client);
+    assert_eq!(caller.catalog_version(), 3);
 
     let top = Caller::from_headers(&complete("mania", "mania"), &token()).unwrap();
     assert_eq!(top.namespace(), "mania");
@@ -71,13 +73,13 @@ fn a_caller_reads_its_four_headers() {
 
 #[test]
 fn the_guard_writes_what_a_service_reads() {
-    let caller = Caller::new("mania/ala", 42, Delegation::Client).unwrap();
+    let caller = Caller::new("mania/ala", 42, Delegation::Client, 3).unwrap();
     assert_eq!(caller.namespace(), "mania");
 
     let mut map = headers(&[("content-type", "application/proto")]);
     caller.write(&mut map, &guard());
     assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
-    assert_eq!(map.len(), 6);
+    assert_eq!(map.len(), 7);
 }
 
 #[test]
@@ -85,13 +87,13 @@ fn writing_replaces_headers_of_the_same_names() {
     let mut map = complete("other", "other");
     map.append("aura-caller-identity", HeaderValue::from_static("more"));
 
-    let caller = Caller::new("mania", u64::MAX, Delegation::Client).unwrap();
+    let caller = Caller::new("mania", u64::MAX, Delegation::Client, u64::MAX).unwrap();
     caller.write(&mut map, &guard());
     assert_eq!(Caller::from_headers(&map, &token()), Ok(caller));
 }
 
 #[test]
-fn new_refuses_a_name_that_is_not_an_identity_name_and_the_number_0() {
+fn new_refuses_a_name_that_is_not_an_identity_name_and_a_number_or_a_version_0() {
     for name in [
         "",
         "Mania",
@@ -102,7 +104,7 @@ fn new_refuses_a_name_that_is_not_an_identity_name_and_the_number_0() {
         "mania/Ala",
     ] {
         assert_eq!(
-            Caller::new(name, 42, Delegation::Client),
+            Caller::new(name, 42, Delegation::Client, 3),
             Err(CallerError::Invalid {
                 header: caller::IDENTITY_HEADER
             }),
@@ -110,9 +112,15 @@ fn new_refuses_a_name_that_is_not_an_identity_name_and_the_number_0() {
         );
     }
     assert_eq!(
-        Caller::new("mania", 0, Delegation::Client),
+        Caller::new("mania", 0, Delegation::Client, 3),
         Err(CallerError::Invalid {
             header: caller::NUMBER_HEADER
+        })
+    );
+    assert_eq!(
+        Caller::new("mania", 42, Delegation::Client, 0),
+        Err(CallerError::Invalid {
+            header: caller::CATALOG_VERSION_HEADER
         })
     );
 }
@@ -124,7 +132,7 @@ fn both_kinds_of_a_delegation_are_written_and_read() {
         (Delegation::Client, "CLIENT"),
         (Delegation::Service, "SERVICE"),
     ] {
-        let caller = Caller::new("mania/echo", 42, delegation).unwrap();
+        let caller = Caller::new("mania/echo", 42, delegation, 3).unwrap();
         let mut map = HeaderMap::new();
         caller.write(&mut map, &guard());
         assert_eq!(map[caller::DELEGATION_HEADER], text);
@@ -132,41 +140,43 @@ fn both_kinds_of_a_delegation_are_written_and_read() {
     }
 }
 
-/// Numer ma jeden zapis: inny tekst tej samej liczby też odpada.
+/// Numer dzwoniącego i wersja katalogu mają jeden zapis: inny tekst tej samej liczby też odpada.
 #[test]
 fn a_number_is_read_only_in_the_form_the_guard_writes() {
-    let read = |number: &str| {
-        let mut map = complete("mania", "mania");
-        map.insert(
-            caller::NUMBER_HEADER,
-            HeaderValue::from_str(number).unwrap(),
-        );
-        Caller::from_headers(&map, &token()).map(|caller| caller.number())
-    };
-    assert_eq!(read("1"), Ok(1));
-    assert_eq!(read("18446744073709551615"), Ok(u64::MAX));
-    for bad in [
-        "",
-        "0",
-        "042",
-        "+42",
-        "-42",
-        " 42",
-        "42 ",
-        "4 2",
-        "4_2",
-        "0x2a",
-        "42.0",
-        "18446744073709551616",
-        "mania",
-    ] {
-        assert_eq!(
-            read(bad),
-            Err(CallerError::Invalid {
-                header: caller::NUMBER_HEADER
-            }),
-            "{bad:?}"
-        );
+    type Field = fn(&Caller) -> u64;
+    let fields: [(&str, Field); 2] = [
+        (caller::NUMBER_HEADER, Caller::number),
+        (caller::CATALOG_VERSION_HEADER, Caller::catalog_version),
+    ];
+    for (header, field) in fields {
+        let read = |number: &str| {
+            let mut map = complete("mania", "mania");
+            map.insert(header, HeaderValue::from_str(number).unwrap());
+            Caller::from_headers(&map, &token()).map(|caller| field(&caller))
+        };
+        assert_eq!(read("1"), Ok(1));
+        assert_eq!(read("18446744073709551615"), Ok(u64::MAX));
+        for bad in [
+            "",
+            "0",
+            "042",
+            "+42",
+            "-42",
+            " 42",
+            "42 ",
+            "4 2",
+            "4_2",
+            "0x2a",
+            "42.0",
+            "18446744073709551616",
+            "mania",
+        ] {
+            assert_eq!(
+                read(bad),
+                Err(CallerError::Invalid { header }),
+                "{header} {bad:?}"
+            );
+        }
     }
 }
 
@@ -214,6 +224,15 @@ fn a_request_without_a_caller_is_refused_by_the_first_missing_header() {
             header: caller::DELEGATION_HEADER
         })
     );
+
+    let mut map = complete("mania", "mania");
+    map.remove("aura-catalog-version");
+    assert_eq!(
+        Caller::from_headers(&map, &token()),
+        Err(CallerError::Missing {
+            header: caller::CATALOG_VERSION_HEADER
+        })
+    );
 }
 
 #[test]
@@ -247,6 +266,7 @@ fn a_value_of_the_wrong_form_is_refused_by_its_header() {
             ("aura-caller-number", "42"),
             ("aura-caller-namespace", namespace),
             ("aura-caller-delegation", delegation),
+            ("aura-catalog-version", "3"),
             ("aura-guard-token", TOKEN),
         ]);
         assert_eq!(
@@ -403,7 +423,7 @@ fn a_guard_token_file_is_a_regular_file_read_without_links() {
 
 #[test]
 fn the_guard_token_is_a_caller_header_the_guard_writes() {
-    let caller = Caller::new("mania", u64::MAX, Delegation::Client).unwrap();
+    let caller = Caller::new("mania", u64::MAX, Delegation::Client, u64::MAX).unwrap();
     let mut map = HeaderMap::new();
     caller.write(&mut map, &guard());
     assert_eq!(map.get(caller::TOKEN_HEADER).unwrap(), TOKEN);
@@ -418,7 +438,7 @@ fn a_service_takes_the_token_of_a_restarted_guard() {
     let file = GuardTokenFile::new(&path);
     let with = |token: &GuardToken| {
         let mut map = HeaderMap::new();
-        Caller::new("mania", u64::MAX, Delegation::Client)
+        Caller::new("mania", u64::MAX, Delegation::Client, u64::MAX)
             .unwrap()
             .write(&mut map, token);
         map

@@ -35,10 +35,11 @@ do grafu przez unifikację cech, więc lista cech o tym nie decyduje.
 
 ## Dzwoniący
 
-Strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego i pisze cztery swoje (FW-184):
+Strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego i pisze pięć swoich (FW-184):
 `Aura-Caller-Identity` (pełna nazwa, np. `mania/ala`), `Aura-Caller-Number` (numer tożsamości,
-np. `42`), `Aura-Caller-Namespace` (przestrzeń, np. `mania`) i `Aura-Caller-Delegation` (rodzaj
-delegacji: `CLIENT`, gdy dzwoni urządzenie, `SERVICE`, gdy dzwoni działająca usługa). Dopisuje też
+np. `42`), `Aura-Caller-Namespace` (przestrzeń, np. `mania`), `Aura-Caller-Delegation` (rodzaj
+delegacji: `CLIENT`, gdy dzwoni urządzenie, `SERVICE`, gdy dzwoni działająca usługa)
+i `Aura-Catalog-Version` (wersja wpisu katalogu, w której sprawdził wywołanie). Dopisuje też
 `Aura-Guard-Token`: token, który zna tylko on i usługa za nim, więc nagłówki dzwoniącego od
 kogoś, kto ominie strażnika, nie przejdą. `korea::caller::Caller` pisze je (`write`) i czyta
 (`from_headers`, token w stałym czasie) ściśle: brak nagłówka, nagłówek dwa razy albo zła
