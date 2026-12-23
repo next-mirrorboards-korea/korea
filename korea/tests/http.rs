@@ -299,6 +299,41 @@ async fn a_connection_with_a_call_keeps_its_place_until_the_call_ends() {
     serving.end().await;
 }
 
+/// Klient, który nie kończy zamykania, nie zabiera miejsca innym: nowe połączenie dostaje miejsce
+/// następnego bezczynnego, a jego własne serwer w końcu zrywa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_does_not_leave_loses_its_place() {
+    let serving = Serving::start(Limits {
+        connections: 2,
+        wait: PATIENCE,
+        preface: Duration::from_millis(200),
+        ..LIMITS
+    })
+    .await;
+    let mut stuck = TcpStream::connect(serving.address).await.unwrap();
+    stuck
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let idle = serving.connect().await;
+    serving.ask(idle.clone(), "/").await.unwrap();
+
+    let began = Instant::now();
+    let next = serving.connect().await;
+    serving.ask(next.clone(), "/").await.unwrap();
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_secs(1) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(PATIENCE, stuck.read_to_end(&mut rest))
+        .await
+        .expect("the server ends the connection");
+    serving.end().await;
+}
+
 /// Tyle połączeń, ile otwiera brama z wieloma wątkami, przy ośmiu miejscach: każde wysyła wywołania
 /// raz za razem i każde wywołanie dostaje odpowiedź, także to, które minęło się z `GOAWAY`.
 #[tokio::test(flavor = "multi_thread")]

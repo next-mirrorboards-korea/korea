@@ -25,6 +25,13 @@ use tower_service::Service;
 /// Najwięcej połączeń, które naraz czekają na miejsce; dalsze serwer zamyka od razu.
 pub const MOST_WAITING: usize = 64;
 
+/// Tyle ma zamykane połączenie na oddanie miejsca, zanim serwer zacznie robić je gdzie indziej.
+const LEAVE: Duration = Duration::from_secs(1);
+
+/// Tyle zamykane połączenie może jeszcze trwać bez wywołań: klient odbiera w tym czasie resztę
+/// ostatniej odpowiedzi.
+const LINGER: Duration = Duration::from_secs(5);
+
 /// Miejsca jednego portu.
 pub struct Places {
     free: Arc<Semaphore>,
@@ -48,6 +55,8 @@ struct Seat {
     /// ([`Place::unused`]).
     idle: Option<u64>,
     closing: bool,
+    /// Zamykane, ale nie oddało miejsca na czas ([`Place::linger`]).
+    late: bool,
     close: CancellationToken,
 }
 
@@ -57,9 +66,11 @@ impl State {
         self.next
     }
 
-    /// Zamyka tyle najdłużej bezczynnych połączeń, ile czeka na miejsce.
+    /// Zamyka tyle najdłużej bezczynnych połączeń, ile czeka na miejsce. Zamykane, które ma znowu
+    /// wywołanie w toku albo się ociąga, miejsca prędko nie odda, więc się nie liczy.
     fn make_room(&mut self) {
-        let mut closing = self.seats.values().filter(|seat| seat.closing).count();
+        let leaving = |seat: &&Seat| seat.closing && !seat.late && seat.calls == 0;
+        let mut closing = self.seats.values().filter(leaving).count();
         while closing < self.waiting {
             let free = |seat: &&mut Seat| !seat.closing && seat.calls == 0 && seat.idle.is_some();
             let Some(seat) = self
@@ -119,6 +130,7 @@ impl Places {
             calls: 0,
             idle: None,
             closing: false,
+            late: false,
             close: close.clone(),
         };
         state.seats.insert(id, seat);
@@ -169,6 +181,28 @@ impl Place {
     /// Spełnia się, gdy połączenie ma oddać miejsce.
     pub fn closing(&self) -> CancellationToken {
         self.close.clone()
+    }
+
+    /// Spełnia się, gdy połączenie ma oddać miejsce, a mimo to trzyma je przez [`LINGER`] bez żadnego
+    /// wywołania: jego klient nie kończy zamykania, więc serwer zrywa je sam.
+    pub async fn linger(&self) {
+        self.close.cancelled().await;
+        tokio::time::sleep(LEAVE).await;
+        self.change(|seat, _| seat.late = true);
+        loop {
+            let idle = self.idle();
+            tokio::time::sleep(LINGER).await;
+            if idle.is_some() && idle == self.idle() {
+                return;
+            }
+        }
+    }
+
+    /// Od kiedy połączenie jest bez wywołań; `None`, gdy jakieś ma.
+    fn idle(&self) -> Option<u64> {
+        let state = self.places.state();
+        let seat = state.seats.get(&self.id)?;
+        if seat.calls == 0 { seat.idle } else { None }
     }
 
     fn change(&self, change: impl FnOnce(&mut Seat, u64)) {
@@ -285,7 +319,7 @@ mod tests {
     use axum::body::Body;
     use tower_service::Service as _;
 
-    use super::{Counted, Place, Places};
+    use super::{Call, Counted, LEAVE, LINGER, Place, Places};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -348,5 +382,52 @@ mod tests {
         assert!(!busy.closing().is_cancelled());
         drop(going);
         assert!(busy.closing().is_cancelled());
+    }
+
+    /// Zamykane połączenie, które ma znowu wywołanie, nie zatrzymuje robienia miejsca gdzie indziej.
+    #[tokio::test]
+    async fn a_call_on_a_closing_connection_does_not_hold_the_others_back() {
+        let places = Places::new(2, WAIT);
+        let [first, second] = [(), ()].map(|()| Arc::new(places.free().unwrap()));
+        first.unused();
+        second.unused();
+        let _waiting = places.queue().unwrap();
+        assert!(first.closing().is_cancelled());
+        assert!(!second.closing().is_cancelled());
+
+        let _call = Call::on(&first);
+        assert!(second.closing().is_cancelled());
+    }
+
+    /// Tak samo zamykane połączenie, którego klient się ociąga: po [`LEAVE`] miejsce robi inne, a ono
+    /// samo ma [`LINGER`] bez wywołań do końca. Wywołanie zaczyna ten czas od nowa.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_does_not_leave_holds_nobody_back_and_ends() {
+        let places = Places::new(2, WAIT);
+        let [first, second] = [(), ()].map(|()| Arc::new(places.free().unwrap()));
+        first.unused();
+        second.unused();
+        let _waiting = places.queue().unwrap();
+        let lingers = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.linger().await }
+        });
+        let short = Duration::from_millis(100);
+        tokio::time::sleep(LEAVE - short).await;
+        assert!(!second.closing().is_cancelled());
+        tokio::time::sleep(2 * short).await;
+        assert!(second.closing().is_cancelled());
+
+        let call = Call::on(&first);
+        tokio::time::sleep(3 * LINGER).await;
+        assert!(!lingers.is_finished(), "a call is in flight");
+        drop(call);
+        tokio::time::sleep(LINGER - short).await;
+        assert!(
+            !lingers.is_finished(),
+            "the rest of the answer may be on its way"
+        );
+        tokio::time::sleep(LINGER + 2 * short).await;
+        assert!(lingers.is_finished());
     }
 }

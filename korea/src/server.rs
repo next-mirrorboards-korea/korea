@@ -9,7 +9,8 @@
 //! się nie zamyka, a połączenia prowadzi pętla connectrpc (`connectrpc::axum::serve`).
 //!
 //! Serwis HTTP stoi na porcie, do którego łączą się obcy, więc serwer trzyma go w granicach
-//! [`Limits`]: liczy połączenia, dla nowego ponad granicę łagodnie zamyka bezczynne, ogłasza małe okna i przyjmuje samo HTTP/2 od pierwszego bajtu.
+//! [`Limits`]: liczy połączenia, dla nowego ponad granicę łagodnie zamyka bezczynne, ogłasza małe
+//! okna i przyjmuje samo HTTP/2 od pierwszego bajtu.
 //! Sondy na tym porcie nie ma: każde żądanie dostaje serwis. Połączenia przyjmuje własna pętla,
 //! a każde prowadzi `connectrpc::server::serve_connection`.
 //!
@@ -31,6 +32,7 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,8 +88,9 @@ pub struct ServerEnvelope {
 /// przeczyta; do ich sumy dochodzi narzut biblioteki HTTP na ramki i nagłówki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Najwięcej otwartych połączeń. Dla następnego serwer łagodnie zamyka najdłużej bezczynne
-    /// (bez wywołań w toku).
+    /// Najwięcej połączeń, które serwer prowadzi naraz. Dla następnego łagodnie zamyka najdłużej
+    /// bezczynne (bez wywołań w toku), a ono czeka. Czeka najwyżej 64: niczego z nich nie czyta,
+    /// ale każde trzyma swój [`socket_buffer`](Limits::socket_buffer).
     pub connections: usize,
     /// Najdłuższe czekanie połączenia ponad granicę na miejsce; potem serwer je zamyka, żeby łączący
     /// się dostał błąd, a nie ciszę.
@@ -115,9 +118,6 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Odpowiedź na początek, który nie jest wstępem HTTP/2: krótka i czytelna dla klienta HTTP/1.1.
 const NOT_HTTP2: &[u8] =
     b"HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-
-/// Bufor jądra na odbiór i osobno na wysyłkę połączenia, które czeka na miejsce.
-const WAITING_BUFFER: usize = 4 * 1024;
 
 /// Przerwa po błędzie `accept` (np. brak deskryptorów), zanim serwer spróbuje znowu.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -290,6 +290,9 @@ impl Server {
     {
         let app = axum::Router::new().fallback_service(service);
         let token = self.stopping.token.clone();
+        // Połączenie dziedziczy bufory gniazda, które je przyjęło. Ustawione dopiero na nim nie
+        // zabierają danych, które już przyszły.
+        buffers(&self.listener, limits.socket_buffer).map_err(serve_error)?;
         let serving = async {
             accept(self.listener, app, limits, self.keepalive, token).await;
             Ok(())
@@ -407,27 +410,21 @@ async fn accept(
         let (app, config, stop) = (app.clone(), config.clone(), stop.clone());
         let refusals = Arc::clone(&refusals);
         connections.spawn(async move {
+            if let Err(error) = bounded(&stream, limits.socket_buffer) {
+                tracing::warn!(%error, "the options of a connection");
+                return;
+            }
             let place = match waiting {
                 None => place,
-                Some(waiting) => {
-                    if let Err(error) = bounded(&stream, WAITING_BUFFER) {
-                        tracing::warn!(%error, "the buffers of a connection");
-                        return;
-                    }
-                    tokio::select! {
-                        place = waiting.place() => place,
-                        () = stop.cancelled() => return,
-                    }
-                }
+                Some(waiting) => tokio::select! {
+                    place = waiting.place() => place,
+                    () = stop.cancelled() => return,
+                },
             };
             let Some(place) = place.map(Arc::new) else {
                 refusals.log("every place for a connection is taken");
                 return;
             };
-            if let Err(error) = bounded(&stream, limits.socket_buffer) {
-                tracing::warn!(%error, "the buffers of a connection");
-                return;
-            }
             let mut stream = stream;
             let opened = tokio::select! {
                 opened = tokio::time::timeout(limits.preface, speaks_http2(&stream)) => opened,
@@ -457,6 +454,7 @@ async fn accept(
                     tokio::select! {
                         _ = connectrpc::server::serve_connection(stream, peer, app, config, ending) => {}
                         () = unused => {}
+                        () = place.linger() => refusals.log("a connection did not give its place up in time"),
                     }
                 }
                 Ok(Ok(false)) => {
@@ -472,11 +470,18 @@ async fn accept(
     while connections.join_next().await.is_some() {}
 }
 
-/// Bufory jądra połączenia `stream` po `bytes` i wysyłka bez zwłoki.
+/// Bufory jądra połączenia `stream` po `bytes`, także gdy przyszło, zanim miało je gniazdo, które je
+/// przyjęło, i wysyłka bez zwłoki.
 fn bounded(stream: &TcpStream, bytes: usize) -> std::io::Result<()> {
-    rustix::net::sockopt::set_socket_recv_buffer_size(stream, bytes)?;
-    rustix::net::sockopt::set_socket_send_buffer_size(stream, bytes)?;
+    buffers(stream, bytes)?;
     stream.set_nodelay(true)
+}
+
+/// Bufory jądra gniazda `socket` po `bytes`.
+fn buffers(socket: &impl AsFd, bytes: usize) -> std::io::Result<()> {
+    rustix::net::sockopt::set_socket_recv_buffer_size(socket, bytes)?;
+    rustix::net::sockopt::set_socket_send_buffer_size(socket, bytes)?;
+    Ok(())
 }
 
 /// Czy `stream` zaczyna się całym wstępem HTTP/2; `false` przy pierwszym innym bajcie i przy końcu
@@ -708,27 +713,40 @@ mod tests {
     use rustix::net::sockopt;
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::bounded;
+    use super::{bounded, buffers};
 
-    /// Bufory połączenia są takie, jak każe granica, a nie takie, jak wybrałoby jądro.
+    /// Bufory połączenia są takie, jak każe granica, a nie takie, jak wybrałoby jądro: od początku,
+    /// po gnieździe, które je przyjęło.
     #[tokio::test]
     async fn the_buffers_of_a_connection_have_their_bound() {
         const BYTES: usize = 40 * 1024;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (caller, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let (_caller, (stream, _)) = (caller.unwrap(), accepted.unwrap());
-        bounded(&stream, BYTES).unwrap();
+        let connection = async || {
+            let (caller, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            (caller.unwrap(), accepted.unwrap().0)
+        };
+        let sizes = |stream: &TcpStream| {
+            let receive = sockopt::socket_recv_buffer_size(stream).unwrap();
+            (receive, sockopt::socket_send_buffer_size(stream).unwrap())
+        };
         // Linux liczy i podaje podwójną wartość.
         let bound = if cfg!(target_os = "linux") {
             2 * BYTES
         } else {
             BYTES
         };
-        let receive = sockopt::socket_recv_buffer_size(&stream).unwrap();
-        let send = sockopt::socket_send_buffer_size(&stream).unwrap();
-        assert_eq!((receive, send), (bound, bound));
+        let (_caller, stream) = connection().await;
+        bounded(&stream, BYTES).unwrap();
+        assert_eq!(sizes(&stream), (bound, bound));
         assert!(stream.nodelay().unwrap());
+
+        buffers(&listener, BYTES).unwrap();
+        let (_caller, inherits) = connection().await;
+        // macOS powiększa odziedziczony bufor odbioru do wielokrotności segmentu.
+        if cfg!(target_os = "linux") {
+            assert_eq!(sizes(&inherits), (bound, bound));
+        }
     }
 }
