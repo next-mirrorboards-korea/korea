@@ -78,9 +78,9 @@ pub struct ServerEnvelope {
     pub max_streams: NonZeroU32,
 }
 
-/// Granice portu, do którego łączą się obcy ([`Server::serve_http`]). Największa pamięć, którą
-/// zajmą połączenia, zanim serwis cokolwiek przeczyta, to suma z tych pól razy
-/// [`connections`](Limits::connections).
+/// Granice portu, do którego łączą się obcy ([`Server::serve_http`]). Od tych pól razy
+/// [`connections`](Limits::connections) zależy, ile pamięci zajmą połączenia, zanim serwis cokolwiek
+/// przeczyta; do ich sumy dochodzi narzut biblioteki HTTP na ramki i nagłówki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Najwięcej otwartych połączeń; następne serwer zamyka od razu, żeby łączący się dostał błąd,
@@ -654,4 +654,34 @@ pub enum ServerError {
     /// Drugi sygnał przerwał zamykanie.
     #[error("a second shutdown signal forced the exit")]
     Forced,
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::net::sockopt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::bounded;
+
+    /// Bufory połączenia są takie, jak każe granica, a nie takie, jak wybrałoby jądro.
+    #[tokio::test]
+    async fn the_buffers_of_a_connection_have_their_bound() {
+        const BYTES: usize = 40 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (caller, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (_caller, (stream, _)) = (caller.unwrap(), accepted.unwrap());
+        bounded(&stream, BYTES).unwrap();
+        // Linux liczy i podaje podwójną wartość.
+        let bound = if cfg!(target_os = "linux") {
+            2 * BYTES
+        } else {
+            BYTES
+        };
+        let receive = sockopt::socket_recv_buffer_size(&stream).unwrap();
+        let send = sockopt::socket_send_buffer_size(&stream).unwrap();
+        assert_eq!((receive, send), (bound, bound));
+        assert!(stream.nodelay().unwrap());
+    }
 }

@@ -49,7 +49,7 @@ const LIMITS: Limits = Limits {
     connections: 4,
     streams: NonZeroU32::new(8).unwrap(),
     stream_window: 16 * 1024,
-    connection_window: 64 * 1024,
+    connection_window: 128 * 1024,
     header_list: 8 * 1024,
     socket_buffer: 64 * 1024,
     preface: PATIENCE,
@@ -238,6 +238,43 @@ async fn a_preface_in_pieces_gets_in() {
         .unwrap()
         .unwrap();
     assert_eq!(settings[3], 4, "{settings:?}");
+    drop(stream);
+    serving.end().await;
+}
+
+/// Strumienie, okna i listę nagłówków serwer podaje dzwoniącemu w swoich ustawieniach (RFC 9113, 6.5.2),
+/// a okno połączenia w pierwszej ramce, która je powiększa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_learns_the_limits_of_a_connection() {
+    let serving = Serving::start(LIMITS).await;
+    let mut stream = TcpStream::connect(serving.address).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    let mut settings = std::collections::BTreeMap::new();
+    let mut window = 65_535;
+    tokio::time::timeout(PATIENCE, async {
+        while settings.is_empty() || window == 65_535 {
+            let mut head = [0; 9];
+            stream.read_exact(&mut head).await.unwrap();
+            let length = usize::from(head[1]) << 8 | usize::from(head[2]);
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+            match head[3] {
+                4 => settings.extend(payload.chunks(6).map(|one| (one[1], number(&one[2..])))),
+                8 => window += number(&payload),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the server says its limits first");
+    assert_eq!(settings.get(&3), Some(&LIMITS.streams.get()));
+    assert_eq!(settings.get(&4), Some(&LIMITS.stream_window));
+    assert_eq!(settings.get(&6), Some(&LIMITS.header_list));
+    assert_eq!(window, LIMITS.connection_window);
     drop(stream);
     serving.end().await;
 }
