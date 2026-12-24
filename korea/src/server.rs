@@ -635,6 +635,9 @@ where
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
+        // Wpis, którego nie da się sformatować albo zapisać, przepada bez śladu. Domyślnie biblioteka
+        // zgłasza to przez `eprintln!`, a on przerywa proces, gdy standardowy błąd nie przyjmuje zapisu.
+        .log_internal_errors(false)
         .init();
 
     let mut signals = Signals::install()?;
