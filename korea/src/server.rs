@@ -451,10 +451,14 @@ async fn accept(
                         place: Arc::clone(&place),
                     };
                     let peer = ConnectionInfo::new().with_peer_addr(peer);
+                    // Termin oddania miejsca jest pierwszy: żądania, które leży w gnieździe, gdy termin
+                    // minął, serwer już nie czyta. Odczytane tuż przed nim może się jeszcze wykonać,
+                    // choć odpowiedź przepadnie z połączeniem.
                     tokio::select! {
+                        biased;
+                        () = place.linger() => refusals.log("a connection did not give its place up in time"),
                         _ = connectrpc::server::serve_connection(stream, peer, app, config, ending) => {}
                         () = unused => {}
-                        () = place.linger() => refusals.log("a connection did not give its place up in time"),
                     }
                 }
                 Ok(Ok(false)) => {

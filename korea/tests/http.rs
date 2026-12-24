@@ -567,6 +567,60 @@ async fn a_request_after_the_goaway_is_not_done_and_the_caller_learns_it() {
     serving.end().await;
 }
 
+/// Żądanie, które leży w gnieździe, gdy mija termin oddania miejsca, się nie wykonuje, a miejsce dostaje
+/// czekający. Zegar stoi i przesuwa go test, a wszystko biegnie na jednym wątku, więc serwer dowiaduje
+/// się o żądaniu i o terminie w tej samej chwili. Rund jest dużo, bo przy losowym wyborze między nimi
+/// jedna zwykle by się udała.
+#[tokio::test]
+async fn a_request_that_waits_when_the_time_to_leave_ends_is_not_done() {
+    const ROUNDS: usize = 40;
+
+    /// Zadania serwera robią wszystko, co mogą, bez czekania.
+    async fn settle() {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let serving = Serving::start(Limits {
+        connections: 1,
+        wait: PATIENCE,
+        ..LIMITS
+    })
+    .await;
+    let mut idle = Caller::open(serving.address).await;
+    idle.ask(1, "/taken").await;
+    for round in 0..ROUNDS {
+        let mut next = Caller::open(serving.address).await;
+        idle.told_to_leave().await;
+
+        tokio::time::pause();
+        settle().await;
+        // Sekunda na oddanie miejsca i pięć na resztę odpowiedzi, każde z zapasem.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        let late = request(3, "/late");
+        assert_eq!(idle.0.try_write(&late).unwrap(), late.len());
+        // Bez oddania wątku: system przekazuje bajty do gniazda serwera, a serwer jeszcze nie patrzy.
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        settle().await;
+        tokio::time::resume();
+
+        assert_eq!(idle.rest().await, (Vec::new(), Vec::new()), "{round}");
+        next.ask(1, "/taken").await;
+        assert!(
+            serving.done().iter().all(|path| path == "/taken"),
+            "round {round}: {:?}",
+            serving.done()
+        );
+        idle = next;
+    }
+    assert_eq!(serving.done().len(), ROUNDS + 1);
+    drop(idle);
+    serving.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn many_connections_share_the_places_and_no_call_is_lost() {
     let serving = Serving::start(Limits {
