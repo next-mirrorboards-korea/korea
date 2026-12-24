@@ -65,6 +65,10 @@ where
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// Tak biblioteka HTTP/2 klienta odmawia wywołania po `GOAWAY` bez błędu, zanim je wyśle. Ucięte
+/// w toku ma inny błąd.
+const UNSENT: &str = "connection error received: not a result of an error";
+
 /// Granice, w których mieszczą się wszystkie testy poza tym, który sprawdza daną granicę.
 const LIMITS: Limits = Limits {
     connections: 4,
@@ -117,21 +121,31 @@ impl Serving {
             .shared(4)
     }
 
-    /// Odpowiedź na `path` tym połączeniem; błąd jako napis.
+    /// Odpowiedź na `path` tym połączeniem; błąd jako napis. Wywołanie, którego klient sam nie wysłał,
+    /// bo serwer właśnie zamyka połączenie, idzie następnym.
     async fn ask(&self, connection: SharedHttp2Connection, path: &str) -> Result<Bytes, String> {
+        loop {
+            match self.once(connection.clone(), path).await {
+                Err(error) if error.contains(UNSENT) => {}
+                answered => return answered,
+            }
+        }
+    }
+
+    async fn once(&self, connection: SharedHttp2Connection, path: &str) -> Result<Bytes, String> {
         let request = http::Request::post(format!("http://{}{path}", self.address))
             .body(full_body(Bytes::from_static(b"body")))
             .unwrap();
         let response = tokio::time::timeout(PATIENCE, connection.send(request))
             .await
             .unwrap()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| told(&error))?;
         response
             .into_body()
             .collect()
             .await
             .map(http_body_util::Collected::to_bytes)
-            .map_err(|error| error.to_string())
+            .map_err(|error| told(&error))
     }
 
     async fn end(self) {
@@ -142,6 +156,14 @@ impl Serving {
             .unwrap()
             .expect("the server stops without an error");
     }
+}
+
+/// Błąd razem ze swoimi przyczynami.
+fn told(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// Ciało żądania, które kończy się dopiero, gdy zniknie pierwsza wartość.
