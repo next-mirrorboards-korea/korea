@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::future::Ready;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,11 @@ const HOLD: &str = "/hold";
 const PEER: &str = "/peer";
 
 /// Serwis, który odpowiada metodą i ścieżką żądania.
-#[derive(Clone)]
-struct Mirror;
+#[derive(Clone, Default)]
+struct Mirror {
+    /// Ścieżki żądań, które serwis dostał, po kolei.
+    done: Arc<Mutex<Vec<String>>>,
+}
 
 impl<B> tower_service::Service<http::Request<B>> for Mirror
 where
@@ -43,6 +47,8 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let path = request.uri().path().to_owned();
+        self.done.lock().unwrap().push(path);
         let body = if request.uri().path() == HOLD {
             let ended = request.into_body().collect();
             let held = futures::stream::once(async move {
@@ -87,6 +93,7 @@ struct Serving {
     address: SocketAddr,
     stop: oneshot::Sender<()>,
     served: JoinHandle<Result<(), ServerError>>,
+    mirror: Mirror,
 }
 
 impl Serving {
@@ -102,14 +109,21 @@ impl Serving {
     fn on(server: Server, limits: Limits) -> Self {
         let address = server.local_addr();
         let (stop, stopped) = oneshot::channel::<()>();
-        let served = tokio::spawn(server.serve_http(Mirror, limits, async move {
+        let mirror = Mirror::default();
+        let served = tokio::spawn(server.serve_http(mirror.clone(), limits, async move {
             let _ = stopped.await;
         }));
         Self {
             address,
             stop,
             served,
+            mirror,
         }
+    }
+
+    /// Ścieżki żądań, które serwis dostał, po kolei.
+    fn done(&self) -> Vec<String> {
+        self.mirror.done.lock().unwrap().clone()
     }
 
     async fn connect(&self) -> SharedHttp2Connection {
@@ -356,8 +370,203 @@ async fn a_connection_that_does_not_leave_loses_its_place() {
     serving.end().await;
 }
 
-/// Tyle połączeń, ile otwiera brama z wieloma wątkami, przy ośmiu miejscach: każde wysyła wywołania
-/// raz za razem i każde wywołanie dostaje odpowiedź, także to, które minęło się z `GOAWAY`.
+/// Dzwoniący, który sam układa ramki HTTP/2 i sam wybiera chwilę odpowiedzi na `PING` serwera:
+/// kolejność żądania i zamykania nie zależy wtedy od zegara.
+struct Caller(TcpStream);
+
+/// Ramka HTTP/2 od serwera.
+struct Frame {
+    kind: u8,
+    stream: u32,
+    payload: Vec<u8>,
+}
+
+/// Rodzaje ramek (RFC 9113, 6) i znacznik: ostatnia ramka strumienia albo odpowiedź na `PING`.
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const SETTINGS: u8 = 4;
+const PING: u8 = 6;
+const GOAWAY: u8 = 7;
+const LAST: u8 = 1;
+
+/// Pierwsza ramka `GOAWAY` łagodnego zamykania: ostatni strumień bez granicy i `NO_ERROR`.
+const LEAVE: (u32, u32) = (u32::MAX >> 1, 0);
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    [&length[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
+}
+
+/// Całe żądanie `POST` na `path` strumieniem `stream`, z nagłówkami bez kompresji.
+fn request(stream: u32, path: &str) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "a"),
+        (":path", path),
+    ] {
+        // Literał bez indeksu (RFC 7541, 6.2.2).
+        block.push(0);
+        for text in [name, value] {
+            block.push(u8::try_from(text.len()).unwrap());
+            block.extend(text.as_bytes());
+        }
+    }
+    // 4: koniec nagłówków.
+    [
+        frame(HEADERS, 4, stream, &block),
+        frame(DATA, LAST, stream, b"body"),
+    ]
+    .concat()
+}
+
+impl Caller {
+    async fn open(address: SocketAddr) -> Self {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let start = [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &frame(SETTINGS, 0, 0, &[]),
+        ];
+        stream.write_all(&start.concat()).await.unwrap();
+        Self(stream)
+    }
+
+    async fn send(&mut self, frames: &[Vec<u8>]) {
+        self.0.write_all(&frames.concat()).await.unwrap();
+    }
+
+    /// Następna ramka; `None`, gdy połączenie się skończyło.
+    async fn next(&mut self) -> Option<Frame> {
+        let read = async {
+            let mut head = [0; 9];
+            self.0.read_exact(&mut head).await.ok()?;
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0; usize::try_from(length).unwrap()];
+            self.0.read_exact(&mut payload).await.ok()?;
+            Some(Frame {
+                kind: head[3],
+                stream: u32::from_be_bytes([head[5], head[6], head[7], head[8]]),
+                payload,
+            })
+        };
+        tokio::time::timeout(PATIENCE, read)
+            .await
+            .expect("the server sends a frame or ends the connection")
+    }
+
+    /// Czyta wszystko do końca połączenia: odpowiedzi według strumieni i ramki `GOAWAY`.
+    async fn rest(&mut self) -> (Vec<(u32, Vec<u8>)>, Vec<(u32, u32)>) {
+        let (mut answers, mut goodbyes) = (Vec::new(), Vec::new());
+        while let Some(frame) = self.next().await {
+            match frame.kind {
+                DATA if !frame.payload.is_empty() => answers.push((frame.stream, frame.payload)),
+                GOAWAY => goodbyes.push(goodbye(&frame)),
+                _ => {}
+            }
+        }
+        (answers, goodbyes)
+    }
+
+    /// Wysyła żądanie na `path` strumieniem `stream` i czeka na jego odpowiedź.
+    async fn ask(&mut self, stream: u32, path: &str) {
+        self.send(&[request(stream, path)]).await;
+        loop {
+            let frame = self.next().await.expect("the connection lives");
+            assert_ne!(frame.kind, GOAWAY, "{:?}", goodbye(&frame));
+            if frame.kind == DATA && !frame.payload.is_empty() {
+                assert_eq!(
+                    (frame.stream, frame.payload),
+                    (stream, answer(path)),
+                    "{path}"
+                );
+                return;
+            }
+        }
+    }
+
+    /// Czeka, aż serwer poprosi o zamknięcie, i oddaje treść jego `PING`, na który dzwoniący jeszcze
+    /// nie odpowiedział.
+    async fn told_to_leave(&mut self) -> Vec<u8> {
+        let mut leave = None;
+        loop {
+            let frame = self.next().await.expect("the connection lives");
+            match frame.kind {
+                GOAWAY => leave = Some(goodbye(&frame)),
+                PING => {
+                    assert_eq!(leave, Some(LEAVE));
+                    return frame.payload;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Ostatni strumień i kod z ramki `GOAWAY`.
+fn goodbye(frame: &Frame) -> (u32, u32) {
+    let number = |at: usize| u32::from_be_bytes(frame.payload[at..at + 4].try_into().unwrap());
+    (number(0), number(4))
+}
+
+fn answer(path: &str) -> Vec<u8> {
+    format!("POST {path}").into_bytes()
+}
+
+/// Serwer z jednym miejscem, bezczynne połączenie, które ma je oddać, i drugie, które na nie czeka.
+async fn leaving() -> (Serving, Caller, Vec<u8>, Caller) {
+    let serving = Serving::start(Limits {
+        connections: 1,
+        wait: PATIENCE,
+        ..LIMITS
+    })
+    .await;
+    let mut idle = Caller::open(serving.address).await;
+    idle.ask(1, "/first").await;
+    let next = Caller::open(serving.address).await;
+    let ping = idle.told_to_leave().await;
+    (serving, idle, ping, next)
+}
+
+/// Żądania, które dzwoniący wysłał, zanim odpowiedział na `PING`, serwer przyjmuje: każde dostaje
+/// odpowiedź, serwis wykonuje je raz, a druga ramka `GOAWAY` podaje numer ostatniego.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_crosses_the_goaway_is_done_once() {
+    let (serving, mut idle, ping, mut next) = leaving().await;
+    idle.ask(3, "/crossed").await;
+    // Żądanie i odpowiedź na `PING` w jednym zapisie: serwer czyta żądanie pierwsze.
+    let pong = frame(PING, LAST, 0, &ping);
+    idle.send(&[request(5, "/last"), pong]).await;
+    let (answers, goodbyes) = idle.rest().await;
+    println!("GOAWAY {LEAVE:?}, then {goodbyes:?}");
+    assert_eq!(answers, [(5, answer("/last"))]);
+    assert_eq!(goodbyes, [(5, 0)]);
+
+    next.ask(1, "/next").await;
+    assert_eq!(serving.done(), ["/first", "/crossed", "/last", "/next"]);
+    drop((idle, next));
+    serving.end().await;
+}
+
+/// Żądania po odpowiedzi na `PING` serwer nie przyjmuje: serwis go nie wykonuje, a druga ramka
+/// `GOAWAY` ma niższy numer, więc dzwoniący wie, że może je powtórzyć nowym połączeniem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_after_the_goaway_is_not_done_and_the_caller_learns_it() {
+    let (serving, mut idle, ping, mut next) = leaving().await;
+    let pong = frame(PING, LAST, 0, &ping);
+    idle.send(&[pong, request(3, "/late")]).await;
+    let (answers, goodbyes) = idle.rest().await;
+    println!("GOAWAY {LEAVE:?}, then {goodbyes:?}");
+    assert_eq!(answers, []);
+    assert_eq!(goodbyes, [(1, 0)]);
+    assert_eq!(serving.done(), ["/first"]);
+
+    next.ask(1, "/late").await;
+    assert_eq!(serving.done(), ["/first", "/late"]);
+    drop((idle, next));
+    serving.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn many_connections_share_the_places_and_no_call_is_lost() {
     let serving = Serving::start(Limits {
