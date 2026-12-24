@@ -71,8 +71,9 @@ where
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Tak biblioteka HTTP/2 klienta odmawia wywołania po `GOAWAY` bez błędu, zanim je wyśle. Ucięte
-/// w toku ma inny błąd.
+/// Błąd wywołania, którego serwer nie przyjął, bo zamyka połączenie przez `GOAWAY` bez błędu: klient
+/// jeszcze go nie wysłał albo jego strumień ma numer wyższy niż ostatni przyjęty z `GOAWAY`. Takie
+/// wywołanie można ponowić. Ucięte w toku ma inny błąd.
 const UNSENT: &str = "connection error received: not a result of an error";
 
 /// Granice, w których mieszczą się wszystkie testy poza tym, który sprawdza daną granicę.
@@ -135,15 +136,20 @@ impl Serving {
             .shared(4)
     }
 
-    /// Odpowiedź na `path` tym połączeniem; błąd jako napis. Wywołanie, którego klient sam nie wysłał,
-    /// bo serwer właśnie zamyka połączenie, idzie następnym.
+    /// Odpowiedź na `path` tym połączeniem; błąd jako napis. Wywołanie, którego serwer nie przyjął, bo
+    /// właśnie zamyka połączenie ([`UNSENT`]), idzie następnym; razem najwyżej [`PATIENCE`].
     async fn ask(&self, connection: SharedHttp2Connection, path: &str) -> Result<Bytes, String> {
-        loop {
-            match self.once(connection.clone(), path).await {
-                Err(error) if error.contains(UNSENT) => {}
-                answered => return answered,
+        let answered = async {
+            loop {
+                match self.once(connection.clone(), path).await {
+                    Err(error) if error.contains(UNSENT) => {}
+                    answered => return answered,
+                }
             }
-        }
+        };
+        tokio::time::timeout(PATIENCE, answered)
+            .await
+            .expect("the server takes the call in time")
     }
 
     async fn once(&self, connection: SharedHttp2Connection, path: &str) -> Result<Bytes, String> {
