@@ -32,6 +32,14 @@ const LEAVE: Duration = Duration::from_secs(1);
 /// ostatniej odpowiedzi.
 const LINGER: Duration = Duration::from_secs(5);
 
+/// Tyle najdłużej trwa, zanim bezczynne połączenie odda miejsce następnemu, także gdy jego klient nie
+/// kończy zamykania. Kto czeka dłużej ([`Limits::wait`]), nie przegrywa z takim klientem. Połączenie, które
+/// nie skończyło jeszcze żadnego wywołania, jest bezczynne dopiero po [`Limits::preface`].
+///
+/// [`Limits::wait`]: super::Limits::wait
+/// [`Limits::preface`]: super::Limits::preface
+pub const HANDOVER: Duration = Duration::from_secs(LEAVE.as_secs() + LINGER.as_secs());
+
 /// Miejsca jednego portu.
 pub struct Places {
     free: Arc<Semaphore>,
@@ -319,7 +327,7 @@ mod tests {
     use axum::body::Body;
     use tower_service::Service as _;
 
-    use super::{Call, Counted, LEAVE, LINGER, Place, Places};
+    use super::{Call, Counted, HANDOVER, LEAVE, LINGER, Place, Places};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -429,5 +437,21 @@ mod tests {
         );
         tokio::time::sleep(LINGER + 2 * short).await;
         assert!(lingers.is_finished());
+    }
+
+    /// Bezczynne połączenie, którego klient milczy, oddaje miejsce po [`HANDOVER`], nie wcześniej i nie
+    /// później.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_hands_its_place_over_in_time() {
+        let places = Places::new(1, 2 * HANDOVER);
+        let place = places.free().unwrap();
+        place.unused();
+        let waiting = places.queue().unwrap();
+        let began = tokio::time::Instant::now();
+        let silent = async move { place.linger().await };
+        let (next, ()) = tokio::join!(waiting.place(), silent);
+        assert!(next.is_some());
+        let more = began.elapsed().checked_sub(HANDOVER);
+        assert!(more.is_some_and(|more| more < Duration::from_millis(10)));
     }
 }

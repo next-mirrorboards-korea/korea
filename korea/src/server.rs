@@ -55,6 +55,7 @@ use crate::envelope::{Envelope, EnvelopeError, NonZeroDuration};
 
 mod places;
 
+pub use places::HANDOVER;
 use places::{Counted, Places};
 
 /// Koperta serwera.
