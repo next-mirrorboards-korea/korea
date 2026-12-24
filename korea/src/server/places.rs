@@ -38,7 +38,7 @@ const LINGER: Duration = Duration::from_secs(5);
 ///
 /// [`Limits::wait`]: super::Limits::wait
 /// [`Limits::preface`]: super::Limits::preface
-pub const HANDOVER: Duration = Duration::from_secs(LEAVE.as_secs() + LINGER.as_secs());
+pub const HANDOVER: Duration = LEAVE.saturating_add(LINGER);
 
 /// Miejsca jednego portu.
 pub struct Places {
